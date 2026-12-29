@@ -77,7 +77,14 @@ export class DshGateway {
     if (this.started) return
     this.started = true
     this.debug.log('gateway.start', { generation: this.session.generation, hostId: this.options.hostScope.hostId })
-    this.unsubscribe = this.session.subscribe((envelope) => { void this.route(envelope) })
+    this.unsubscribe = this.session.subscribe((envelope) => {
+      void this.route(envelope).catch((error) => {
+        this.debug.log('gateway.route.error', {
+          ...envelopeDebugFields(envelope),
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
+    })
     this.session.start()
   }
 
@@ -124,7 +131,9 @@ export class DshGateway {
           this.sendError(envelope, 'STREAM_FAILED', error instanceof Error ? error.message : 'DSH 流清理失败')
         } finally {
           // Feature 清理失败也不能让已取消的流继续占用会话配额。
-          this.streams.delete(envelope.streamId)
+          if (this.streams.get(envelope.streamId) === active) {
+            this.streams.delete(envelope.streamId)
+          }
         }
       } else if (this.opening.has(envelope.streamId)) {
         // openStream 尚未完成时不能调用尚不存在的 context；记录取消，
@@ -140,13 +149,50 @@ export class DshGateway {
       return
     }
     if (envelope.type === 'stream.window') {
-      await active.feature.handleWindow?.(active.context, envelope)
+      try {
+        await active.feature.handleWindow?.(active.context, envelope)
+      } catch (error) {
+        await this.failActiveStream(active, envelope, error, 'DSH 流窗口处理失败')
+      }
       return
     }
-    await active.feature.handleMessage?.(active.context, envelope)
+    try {
+      await active.feature.handleMessage?.(active.context, envelope)
+    } catch (error) {
+      await this.failActiveStream(active, envelope, error, 'DSH 流消息处理失败')
+    }
+  }
+
+  private async failActiveStream(
+    active: { envelope: DshEnvelope; feature: DshGatewayFeature; context: DshStreamContext },
+    envelope: DshEnvelope,
+    error: unknown,
+    fallbackDetail: string,
+  ): Promise<void> {
+    const detail = error instanceof Error ? error.message : fallbackDetail
+    this.debug.log('gateway.stream.error', {
+      ...envelopeDebugFields(envelope),
+      error: error instanceof Error ? error.message : String(error),
+    })
+    if (this.streams.get(envelope.streamId) !== active) return
+    this.streams.delete(envelope.streamId)
+    try {
+      await active.feature.handleMessage?.(active.context, {
+        ...active.envelope,
+        type: 'stream.cancel',
+        meta: { reason: detail },
+      })
+    } catch (cleanupError) {
+      this.debug.log('gateway.stream.cleanup.failed', {
+        ...envelopeDebugFields(envelope),
+        error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      })
+    }
+    this.sendError(envelope, 'STREAM_FAILED', detail)
   }
 
   private async openStream(envelope: DshEnvelope): Promise<void> {
+    if (!this.started || this.isSessionClosed()) return
     if (this.streams.has(envelope.streamId)) {
       this.sendError(envelope, 'MESSAGE_INVALID', 'streamId 已经使用')
       return
@@ -163,8 +209,10 @@ export class DshGateway {
     }
     this.opening.add(envelope.streamId)
     let streamHandlerStarted = false
+    let activeEntry: { envelope: DshEnvelope; feature: DshGatewayFeature; context: DshStreamContext } | undefined
     try {
       const feature = await this.findFeature(envelope)
+      if (!this.started || this.isSessionClosed()) return
       if (!feature) {
         this.debug.log('gateway.feature.missing', envelopeDebugFields(envelope))
         this.sendError(envelope, 'FEATURE_DISABLED', '没有启用匹配的 DSH 功能模块')
@@ -175,31 +223,34 @@ export class DshGateway {
         this.send({ ...envelope, type: 'stream.close', sequence: this.nextSequence(), meta: {} })
         return
       }
-    let context!: DshStreamContext
-    context = {
-      envelope,
-      session: this.session,
-      send: (type, meta = {}, body) => {
-        const message: DshEnvelope = {
-          ...envelope,
-          messageId: `${envelope.streamId}_${this.nextSequence()}`,
-          type,
-          sequence: this.nextSequence(),
-          meta,
-          ...(body === undefined ? {} : { body }),
-        }
-        this.send(message)
-      },
-      close: () => {
-        this.streams.delete(envelope.streamId)
-        this.send({ ...envelope, type: 'stream.close', sequence: this.nextSequence(), meta: {} })
-      },
-    }
-    this.streams.set(envelope.streamId, { envelope, feature, context })
-    // 进入 streams 后已经完成异步初始化，不能再同时计入 opening。
-    // 否则一个正在处理的流会被计算两次，实际并发达到上限一半就会误报流控错误。
-    this.opening.delete(envelope.streamId)
-    this.debug.log('gateway.stream.accepted', { ...envelopeDebugFields(envelope), feature: feature.operation ?? feature.channel ?? 'custom' })
+      let context!: DshStreamContext
+      context = {
+        envelope,
+        session: this.session,
+        send: (type, meta = {}, body) => {
+          const message: DshEnvelope = {
+            ...envelope,
+            messageId: `${envelope.streamId}_${this.nextSequence()}`,
+            type,
+            sequence: this.nextSequence(),
+            meta,
+            ...(body === undefined ? {} : { body }),
+          }
+          this.send(message)
+        },
+        close: () => {
+          if (activeEntry && this.streams.get(envelope.streamId) === activeEntry) {
+            this.streams.delete(envelope.streamId)
+          }
+          this.send({ ...envelope, type: 'stream.close', sequence: this.nextSequence(), meta: {} })
+        },
+      }
+      activeEntry = { envelope, feature, context }
+      this.streams.set(envelope.streamId, activeEntry)
+      // 进入 streams 后已经完成异步初始化，不能再同时计入 opening。
+      // 否则一个正在处理的流会被计算两次，实际并发达到上限一半就会误报流控错误。
+      this.opening.delete(envelope.streamId)
+      this.debug.log('gateway.stream.accepted', { ...envelopeDebugFields(envelope), feature: feature.operation ?? feature.channel ?? 'custom' })
       this.send({ ...envelope, type: 'stream.accepted', sequence: this.nextSequence(), meta: { channel: envelope.channel } })
       if (!feature.handleStream) return
       streamHandlerStarted = true
@@ -209,14 +260,15 @@ export class DshGateway {
       }
     } catch (error) {
       this.debug.log('gateway.stream.error', { ...envelopeDebugFields(envelope), error: error instanceof Error ? error.message : String(error) })
-      if (this.streams.has(envelope.streamId)) {
-        this.sendError(envelope, 'STREAM_FAILED', error instanceof Error ? error.message : 'DSH 流处理失败')
+      if (activeEntry && this.streams.get(envelope.streamId) === activeEntry) {
         this.streams.delete(envelope.streamId)
+        this.sendError(envelope, 'STREAM_FAILED', error instanceof Error ? error.message : 'DSH 流处理失败')
       }
     } finally {
       this.opening.delete(envelope.streamId)
       this.cancelledOpening.delete(envelope.streamId)
-      if (streamHandlerStarted && this.streams.delete(envelope.streamId)) {
+      if (streamHandlerStarted && activeEntry && this.streams.get(envelope.streamId) === activeEntry) {
+        this.streams.delete(envelope.streamId)
         // handleStream 正常返回但遗漏 context.close 时，网关仍必须收敛流状态。
         try {
           this.send({ ...envelope, type: 'stream.close', sequence: this.nextSequence(), meta: {} })
@@ -244,19 +296,47 @@ export class DshGateway {
     return undefined
   }
 
+  private isSessionClosed(): boolean {
+    return this.session.state === 'closed'
+  }
+
   private sendError(envelope: DshEnvelope, code: string, detail: string): void {
     this.debug.log('gateway.error', { code, detail, ...envelopeDebugFields(envelope) })
-    this.send({
-      ...envelope,
-      messageId: `${envelope.messageId}_error`,
-      type: 'stream.error',
-      sequence: this.nextSequence(),
-      meta: { errorCode: code, detail, retryable: false },
-    })
+    if (this.isSessionClosed()) {
+      this.debug.log('gateway.send.drop', { code, ...envelopeDebugFields(envelope) })
+      return
+    }
+    try {
+      this.send({
+        ...envelope,
+        messageId: `${envelope.messageId}_error`,
+        type: 'stream.error',
+        sequence: this.nextSequence(),
+        meta: { errorCode: code, detail, retryable: false },
+      })
+    } catch (error) {
+      this.debug.log('gateway.error.send-failed', {
+        code,
+        detail,
+        ...envelopeDebugFields(envelope),
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   private send(envelope: DshEnvelope): void {
-    this.session.send(envelope)
+    if (this.isSessionClosed()) {
+      this.debug.log('gateway.send.drop', envelopeDebugFields(envelope))
+      return
+    }
+    try {
+      this.session.send(envelope)
+    } catch (error) {
+      this.debug.log('gateway.send.failed', {
+        ...envelopeDebugFields(envelope),
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   private nextSequence(): number {

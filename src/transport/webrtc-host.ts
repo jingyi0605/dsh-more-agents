@@ -110,11 +110,22 @@ export async function acceptWebRtcHost(options: WebRtcHostAcceptorOptions): Prom
       }
     }, 20_000)
     : undefined
+  const MAX_CLOSED_SESSION_IDS = 512
   const sessions = new Map<string, HostSessionImpl>()
   const queuedCandidates = new Map<string, Array<{ candidate: string; sdpMid: string | null }>>()
+  const closedSessions = new Set<string>()
   let closed = false
+  const markSessionClosed = (sessionId: string) => {
+    closedSessions.delete(sessionId)
+    closedSessions.add(sessionId)
+    if (closedSessions.size > MAX_CLOSED_SESSION_IDS) {
+      const oldest = closedSessions.values().next().value
+      if (oldest !== undefined) closedSessions.delete(oldest)
+    }
+  }
 
   const onMessage = (event: Event) => {
+    if (closed) return
     const raw = (event as MessageEvent<string>).data
     if (typeof raw !== 'string') return
     let message: HostSignalingMessage
@@ -122,62 +133,148 @@ export async function acceptWebRtcHost(options: WebRtcHostAcceptorOptions): Prom
     debug.log('signaling.message', { type: message.type, sessionId: 'sessionId' in message ? message.sessionId : null })
     if (message.type === 'offer') {
       if (message.senderRole !== 'client' || !message.sessionId || !message.sdp) return
-      void handleOffer(message.sessionId, message.sdp)
+      void handleOffer(message.sessionId, message.sdp).catch((error) => {
+        debug.log('signaling.offer.error', {
+          sessionId: message.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
       return
     }
     if (message.type === 'candidate') {
       if (message.senderRole !== 'client' || !message.sessionId || !message.candidate) return
       const session = sessions.get(message.sessionId)
-      if (session) void session.addCandidate({ candidate: message.candidate, sdpMid: message.mid })
-      else queuedCandidates.set(message.sessionId, [
-        ...(queuedCandidates.get(message.sessionId) ?? []),
-        { candidate: message.candidate, sdpMid: message.mid },
-      ])
+      if (session) {
+        void session.addCandidate({ candidate: message.candidate, sdpMid: message.mid }).catch((error) => {
+          debug.log('signaling.candidate.error', {
+            sessionId: message.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
+      } else if (closedSessions.has(message.sessionId)) {
+        debug.log('signaling.candidate.drop', { sessionId: message.sessionId })
+      } else {
+        queuedCandidates.set(message.sessionId, [
+          ...(queuedCandidates.get(message.sessionId) ?? []),
+          { candidate: message.candidate, sdpMid: message.mid },
+        ])
+      }
       return
     }
     if (message.type === 'peer-left' && message.peerRole === 'client' && message.sessionId) {
-      void closeSession(message.sessionId)
+      void closeSession(message.sessionId).catch((error) => {
+        debug.log('signaling.peer-left.error', {
+          sessionId: message.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
     }
   }
-  const onClose = () => { void closeAllSessions() }
+  const onClose = () => {
+    void closeAllSessions().catch((error) => {
+      debug.log('signaling.close.error', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }
+  const onError = (event: Event) => {
+    const maybeError = (event as Event & { error?: unknown; message?: unknown }).error
+      ?? (event as Event & { message?: unknown }).message
+    debug.log('signaling.error', {
+      error: maybeError instanceof Error ? maybeError.message : (maybeError === undefined ? 'signaling error' : String(maybeError)),
+    })
+  }
   signaling.addEventListener('message', onMessage)
   signaling.addEventListener('close', onClose)
+  try {
+    signaling.addEventListener('error', onError)
+  } catch (error) {
+    debug.log('signaling.error-listener.failed', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
 
-  const closeSession = async (sessionId: string) => {
+  const closeSession = async (sessionId: string, expectedSession?: HostSessionImpl) => {
+    const current = sessions.get(sessionId)
+    if (expectedSession !== undefined && current !== expectedSession) {
+      try {
+        await expectedSession.close()
+      } catch (error) {
+        debug.log('session.close.failed', {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+      return
+    }
+    markSessionClosed(sessionId)
     queuedCandidates.delete(sessionId)
-    const session = sessions.get(sessionId)
-    if (!session) return
+    if (!current) return
     sessions.delete(sessionId)
-    await session.close()
-    await options.onSessionClosed?.(sessionId)
+    try {
+      await current.close()
+    } catch (error) {
+      debug.log('session.close.failed', {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    try {
+      await options.onSessionClosed?.(sessionId)
+    } catch (error) {
+      debug.log('session.on-closed.failed', {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
   const closeAllSessions = async () => {
     const current = [...sessions.keys()]
-    await Promise.all(current.map((sessionId) => closeSession(sessionId)))
+    await Promise.allSettled(current.map((sessionId) => closeSession(sessionId)))
   }
   const handleOffer = async (sessionId: string, sdp: string) => {
     if (closed) return
+    closedSessions.delete(sessionId)
     let session = sessions.get(sessionId)
-    if (!session) {
-      session = new HostSessionImpl(
+    try {
+      if (!session) {
+        let createdSession!: HostSessionImpl
+        createdSession = new HostSessionImpl(
+          sessionId,
+          options.peerConnectionFactory({
+            iceServers: options.signalingTicket.iceServers,
+            iceTransportPolicy: options.signalingTicket.iceTransportPolicy,
+          }),
+          signaling,
+          options.onConnection,
+          () => closeSession(sessionId, createdSession),
+          TUNNEL_DATA_CHANNEL_LABEL,
+          options.disconnectedGracePeriodMs,
+          debug,
+        )
+        session = createdSession
+        sessions.set(sessionId, session)
+      }
+      const earlyCandidates = queuedCandidates.get(sessionId)
+      if (earlyCandidates) {
+        queuedCandidates.delete(sessionId)
+        for (const candidate of earlyCandidates) {
+          session.enqueueCandidate(candidate)
+        }
+      }
+      await session.answerOffer(sdp)
+      if (closed || sessions.get(sessionId) !== session) {
+        await closeSession(sessionId, session)
+        return
+      }
+      await session.drainCandidates()
+    } catch (error) {
+      debug.log('session.offer.failed', {
         sessionId,
-        options.peerConnectionFactory({
-          iceServers: options.signalingTicket.iceServers,
-          iceTransportPolicy: options.signalingTicket.iceTransportPolicy,
-        }),
-        signaling,
-        options.onConnection,
-        () => { void closeSession(sessionId) },
-        TUNNEL_DATA_CHANNEL_LABEL,
-        options.disconnectedGracePeriodMs,
-        options.debug,
-      )
-      sessions.set(sessionId, session)
+        error: error instanceof Error ? error.message : String(error),
+      })
+      await closeSession(sessionId, session)
     }
-    await session.answerOffer(sdp)
-    const candidates = queuedCandidates.get(sessionId) ?? []
-    queuedCandidates.delete(sessionId)
-    for (const candidate of candidates) await session.addCandidate(candidate)
   }
 
   return {
@@ -189,8 +286,21 @@ export async function acceptWebRtcHost(options: WebRtcHostAcceptorOptions): Prom
       if (heartbeat !== undefined) clearInterval(heartbeat)
       signaling.removeEventListener('message', onMessage)
       signaling.removeEventListener('close', onClose)
+      try {
+        signaling.removeEventListener('error', onError)
+      } catch {
+        // 忽略最小 fake signaling socket 不支持 error 退订的情况。
+      }
+      queuedCandidates.clear()
+      closedSessions.clear()
       await closeAllSessions()
-      signaling.close(1000, 'host closed')
+      try {
+        signaling.close(1000, 'host closed')
+      } catch (error) {
+        debug.log('signaling.close.failed', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
     },
   }
 }
@@ -206,6 +316,7 @@ class HostSessionImpl implements WebRtcHostSession {
   private closed = false
   private offerPromise: Promise<void> | null = null
   private remoteDescriptionReady = false
+  private drainingCandidates = false
   private readonly pendingCandidates: Array<{ candidate: string; sdpMid: string | null }> = []
 
   constructor(
@@ -222,26 +333,46 @@ class HostSessionImpl implements WebRtcHostSession {
     this.peerConnection.addEventListener?.('iceconnectionstatechange', this.onPeerState)
     this.peerConnection.onicecandidate = (event) => {
       if (this.closed || !event.candidate) return
-      this.signaling.send(JSON.stringify({
+      sendSignalingSafely(this.signaling, {
         type: 'candidate',
         candidate: event.candidate.candidate,
         mid: event.candidate.sdpMid,
         sessionId: this.sessionId,
-      }))
+      }, this.debug, { sessionId: this.sessionId })
     }
     this.peerConnection.ondatachannel = (event) => {
       if (this.closed) return
       const channel = event.channel
       if (channelLabel && 'label' in channel && typeof (channel as DataChannelLike & { label?: unknown }).label === 'string'
         && (channel as DataChannelLike & { label: string }).label !== channelLabel) {
-        channel.close()
+        try { channel.close() } catch { /* ignore */ }
         return
       }
-      if (this._carrier) void this._carrier.close()
+      if (this._carrier) {
+        void this._carrier.close().catch((error) => {
+          this.debug?.log('data-channel.previous-close.failed', {
+            sessionId: this.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
+      }
       this.debug?.log('data-channel.accepted', { sessionId: this.sessionId, label: channel.label ?? null })
-      this._carrier = createRelayTunnelHostCarrier(createDataChannelCarrier(channel, { ...(this.debug ? { debug: this.debug } : {}) }), this.debug)
-      this._carrier.onClosed?.(() => { void this.onTransportClosed() })
-      void this.onConnection?.(this)
+      const carrier = createRelayTunnelHostCarrier(createDataChannelCarrier(channel, { ...(this.debug ? { debug: this.debug } : {}) }), this.debug)
+      this._carrier = carrier
+      carrier.onClosed?.(() => {
+        if (this._carrier === carrier) this.notifyTransportClosed('data-channel-closed')
+      })
+      void (async () => {
+        try {
+          await this.onConnection?.(this)
+        } catch (error) {
+          this.debug?.log('session.on-connection.failed', {
+            sessionId: this.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          })
+          this.notifyTransportClosed('on-connection-failed')
+        }
+      })()
     }
   }
 
@@ -253,50 +384,131 @@ class HostSessionImpl implements WebRtcHostSession {
     return this.offerPromise
   }
 
+  enqueueCandidate(candidate: { candidate: string; sdpMid: string | null }): void {
+    if (this.closed) return
+    this.pendingCandidates.push(candidate)
+  }
+
   async addCandidate(candidate: { candidate: string; sdpMid: string | null }): Promise<void> {
     if (this.closed) return
-    if (!this.remoteDescriptionReady) {
-      this.pendingCandidates.push(candidate)
-      return
+    this.pendingCandidates.push(candidate)
+    if (!this.remoteDescriptionReady || this.drainingCandidates) return
+    await this.drainCandidates()
+  }
+
+  async drainCandidates(): Promise<void> {
+    if (this.drainingCandidates || !this.remoteDescriptionReady || this.closed) return
+    this.drainingCandidates = true
+    try {
+      while (!this.closed && this.pendingCandidates.length > 0) {
+        const candidate = this.pendingCandidates.shift()!
+        try {
+          await this.peerConnection.addIceCandidate(candidate)
+        } catch (error) {
+          this.debug?.log('session.candidate.failed', {
+            sessionId: this.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
+    } finally {
+      this.drainingCandidates = false
     }
-    await this.peerConnection.addIceCandidate(candidate)
   }
 
   private async answerOfferOnce(sdp: string): Promise<void> {
     if (this.closed) return
     await this.peerConnection.setRemoteDescription({ type: 'offer', sdp })
+    if (this.closed) return
     this.remoteDescriptionReady = true
-    const pendingCandidates = this.pendingCandidates.splice(0)
-    for (const candidate of pendingCandidates) await this.peerConnection.addIceCandidate(candidate)
+    await this.drainCandidates()
+    if (this.closed) return
     const answer = await this.peerConnection.createAnswer()
     // 先发 answer 再 setLocalDescription：werift 的 setLocalDescription 内部会 await
     // gatherCandidates()，STUN/TURN 不可达时要等满 5s 才返回。answer SDP 由 createAnswer
     // 生成，已带 ice-ufrag/ice-pwd 与 DTLS fingerprint，候选靠 trickle 后续补发，
     // 因此这里无需等收集完成。
     if (!this.closed) {
-      this.signaling.send(JSON.stringify({ type: 'answer', sdp: answer.sdp ?? '', sessionId: this.sessionId }))
+      const sent = sendSignalingSafely(this.signaling, {
+        type: 'answer',
+        sdp: answer.sdp ?? '',
+        sessionId: this.sessionId,
+      }, this.debug, { sessionId: this.sessionId })
+      if (!sent) {
+        throw new Error('Relay signaling send failed while answering offer')
+      }
     }
+    if (this.closed) return
     await this.peerConnection.setLocalDescription(answer)
   }
 
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.pendingCandidates.length = 0
     this.peerConnection.onicecandidate = null
     this.peerConnection.ondatachannel = null
     this.peerConnection.removeEventListener?.('connectionstatechange', this.onPeerState)
     this.peerConnection.removeEventListener?.('iceconnectionstatechange', this.onPeerState)
-    await this._carrier?.close()
+    const carrier = this._carrier
     this._carrier = null
-    this.peerConnection.close()
+    try {
+      await carrier?.close()
+    } catch (error) {
+      this.debug?.log('session.carrier-close.failed', {
+        sessionId: this.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    try {
+      this.peerConnection.close()
+    } catch (error) {
+      this.debug?.log('session.peer-close.failed', {
+        sessionId: this.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  private notifyTransportClosed(reason: string): void {
+    void (async () => {
+      try {
+        await this.onTransportClosed()
+      } catch (error) {
+        this.debug?.log('session.transport-closed.failed', {
+          sessionId: this.sessionId,
+          type: reason,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })()
   }
 
   private readonly onPeerState = () => {
     const state = this.peerConnection as HostPeerConnectionLike & { connectionState?: string; iceConnectionState?: string }
     const value = state.connectionState ?? state.iceConnectionState
     if (value === 'failed' || value === 'closed') {
-      void this.onTransportClosed()
+      this.notifyTransportClosed(`peer-${value}`)
     }
+  }
+}
+
+function sendSignalingSafely(
+  signaling: SignalingSocketLike,
+  payload: Record<string, unknown>,
+  debug: DshTransportDebugLogger | undefined,
+  context: Record<string, unknown>,
+): boolean {
+  try {
+    signaling.send(JSON.stringify(payload))
+    return true
+  } catch (error) {
+    debug?.log('signaling.send.failed', {
+      ...context,
+      type: typeof payload.type === 'string' ? payload.type : undefined,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return false
   }
 }
 

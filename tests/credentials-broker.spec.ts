@@ -195,3 +195,102 @@ test('credential broker cleans expired child processes', async (t) => {
   await running
   assert.equal(killed, true)
 })
+
+test('credential broker ignores abrupt client socket resets and executes single-connection exec requests only once', async (t) => {
+  const net = await import('node:net')
+  const uncaught: unknown[] = []
+  const onUncaught = (error: unknown): void => { uncaught.push(error) }
+  process.on('uncaughtException', onUncaught)
+  t.after(() => { process.off('uncaughtException', onUncaught) })
+
+  let spawnCount = 0
+  let releasePendingChild: (() => void) | undefined
+  const fakeSpawn = (() => {
+    spawnCount += 1
+    const current = spawnCount
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: Readable
+      stderr: Readable
+      kill: () => boolean
+      once: ChildProcess['once']
+    }
+    child.stdout = Readable.from([`run-${current}`])
+    child.stderr = Readable.from([])
+    child.kill = () => true
+    if (current === 1) {
+      releasePendingChild = () => child.emit('close', 0, null)
+    } else {
+      setImmediate(() => child.emit('close', 0, null))
+    }
+    return child as unknown as ChildProcess
+  }) as unknown as typeof import('node:child_process').spawn
+
+  const { service, broker } = await createBroker({ spawn: fakeSpawn })
+  t.after(async () => { await broker.deactivate(); service.deactivate() })
+
+  const issued = await broker.issue({ sessionId: 'session-socket', credentialId: 'ssh' })
+  const env = broker.processEnvironment('session-socket')
+  const connectToBroker = () => (
+    env.endpoint.startsWith('unix:')
+      ? net.createConnection(env.endpoint.slice('unix:'.length))
+      : net.createConnection({
+          host: env.endpoint.slice('tcp://'.length).split(':')[0]!,
+          port: Number(env.endpoint.slice('tcp://'.length).split(':').at(-1)),
+        })
+  )
+
+  const execPayload = JSON.stringify({
+    action: 'exec',
+    token: env.token,
+    code: issued.requestCode,
+    argv: [process.execPath, '-e', 'process.stdout.write("ok")'],
+  })
+
+  // 1. 客户端发送请求后在响应写回前异常 reset 断开，服务端不得抛出未捕获 error。
+  const resetClient = connectToBroker()
+  resetClient.on('error', () => undefined)
+  await new Promise<void>((resolve, reject) => {
+    resetClient.once('connect', () => resolve())
+    resetClient.once('error', reject)
+  })
+  resetClient.write(`${execPayload}\n`)
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(spawnCount, 1)
+  if (typeof resetClient.resetAndDestroy === 'function') resetClient.resetAndDestroy()
+  else resetClient.destroy()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  releasePendingChild?.()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(uncaught.length, 0)
+
+  // 2. 单连接分包写入并在首行后追加尾随字节与第二条请求时，exec 只执行一次。
+  const splitPoint = Math.floor(execPayload.length / 2)
+  const chunkedClient = connectToBroker()
+  chunkedClient.setEncoding('utf8')
+  chunkedClient.on('error', () => undefined)
+  const responsePromise = new Promise<string>((resolve) => {
+    let data = ''
+    chunkedClient.on('data', (chunk) => { data += String(chunk) })
+    chunkedClient.once('end', () => resolve(data))
+    chunkedClient.once('close', () => resolve(data))
+  })
+  await new Promise<void>((resolve, reject) => {
+    chunkedClient.once('connect', () => resolve())
+    chunkedClient.once('error', reject)
+  })
+  chunkedClient.write(execPayload.slice(0, splitPoint))
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  chunkedClient.write(`${execPayload.slice(splitPoint)}\n`)
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  chunkedClient.write(`${execPayload}\nextra-trailing-bytes\n`)
+  chunkedClient.end()
+
+  const rawResponse = await responsePromise
+  const lines = rawResponse.trim().split('\n').filter(Boolean)
+  assert.equal(lines.length, 1)
+  const parsed = JSON.parse(lines[0]!) as { ok: boolean; value?: { stdout?: string; exitCode?: number } }
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.value?.stdout, 'run-2')
+  assert.equal(spawnCount, 2, '单连接追加尾随字节不得触发第二次 exec')
+  assert.equal(uncaught.length, 0)
+})

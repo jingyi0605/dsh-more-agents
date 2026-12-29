@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { delimiter, dirname, join } from 'node:path'
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net'
+import { existsSync } from 'node:fs'
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -431,21 +432,44 @@ export class CredentialBroker {
 
   private handleSocket(socket: Socket): void {
     let buffer = ''
+    let handled = false
+    const writeResponse = (payload: string): void => {
+      if (socket.destroyed || !socket.writable || socket.writableEnded) return
+      try {
+        socket.end(payload)
+      } catch {
+        if (!socket.destroyed) socket.destroy()
+      }
+    }
+    socket.on('error', () => {
+      handled = true
+      buffer = ''
+      if (!socket.destroyed) socket.destroy()
+    })
+    socket.on('close', () => {
+      handled = true
+      buffer = ''
+    })
     socket.setEncoding('utf8')
     socket.on('data', (chunk) => {
+      if (handled) return
       buffer += String(chunk)
       if (Buffer.byteLength(buffer, 'utf8') > MAX_REQUEST_BYTES) {
+        handled = true
+        buffer = ''
         socket.destroy()
         return
       }
       const newline = buffer.indexOf('\n')
       if (newline < 0) return
+      handled = true
       const line = buffer.slice(0, newline)
+      buffer = ''
       void this.handleRequest(line).then((response) => {
-        socket.end(`${JSON.stringify(response)}\n`)
+        writeResponse(`${JSON.stringify(response)}\n`)
       }, (error) => {
         const rpcError = error instanceof CodingNsRpcError ? error : brokerError('CREDENTIAL_COMMAND_FAILED', 'Credential broker request failed')
-        socket.end(`${JSON.stringify({ ok: false, error: { code: rpcError.code, message: rpcError.message } })}\n`)
+        writeResponse(`${JSON.stringify({ ok: false, error: { code: rpcError.code, message: rpcError.message } })}\n`)
       })
     })
   }
@@ -529,6 +553,7 @@ function listenServer(server: Server, portOrPath: number | string, host?: string
       reject(error)
     }
     const onListening = (): void => {
+      server.on('error', () => undefined)
       server.off('error', onError)
       resolve()
     }
@@ -569,5 +594,9 @@ function brokerError(code: string, message: string): CodingNsRpcError {
 
 function defaultCliModulePath(): string {
   const moduleDirectory = dirname(fileURLToPath(import.meta.url))
-  return join(moduleDirectory, '../../../../../', 'bin', 'codingns-credential.mjs')
+  const distCandidate = join(moduleDirectory, '../../../../../', 'bin', 'codingns-credential.mjs')
+  if (existsSync(distCandidate)) return distCandidate
+  const sourceCandidate = join(moduleDirectory, '../../../', 'bin', 'codingns-credential.mjs')
+  if (existsSync(sourceCandidate)) return sourceCandidate
+  return distCandidate
 }
