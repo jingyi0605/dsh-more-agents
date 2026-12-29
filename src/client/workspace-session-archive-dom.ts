@@ -1,7 +1,7 @@
 import { dshThemeColor } from './theme.js'
 import { isWorkspaceDecorationMutation } from './workspace-row-decoration.js'
 import { providerVisual } from './provider-icons.js'
-import { sessionAdapterId } from './session-adapter-cache.js'
+import { sessionAdapterId, subscribeSessionAdapters } from './session-adapter-cache.js'
 import type { NativeWorkspaceSnapshot } from './native-workspace-store.js'
 import { resolveCodingNsTranslator, type CodingNsLocale, type CodingNsTranslator } from './locale.js'
 
@@ -57,6 +57,8 @@ export interface WorkspaceSessionArchiveDomOptions {
   readonly now?: () => number
   /** 会话到 Agent 的映射；默认读取与侧栏 Logo 同源的会话绑定缓存。 */
   readonly adapterIdForSession?: (sessionId: string) => string | undefined
+  /** 打开归档弹窗前刷新会话到 Agent 的映射；即使未开启侧栏 Logo 也能拿到最新绑定。 */
+  readonly refreshAdapters?: () => Promise<void> | void
   /**
    * 原生 Workspace 列表快照。
    *
@@ -103,6 +105,7 @@ export function startWorkspaceSessionArchiveDom(
   // SessionStore 只记录显式选择；没有外部绑定时，DSH Registry 的权威默认值就是 dsh。
   const adapterIdForSession = options.adapterIdForSession
     ?? ((sessionId: string): string => sessionAdapterId(sessionId) ?? 'dsh')
+  const refreshAdapters = options.refreshAdapters
   const readNativeWorkspaceSnapshot = options.readNativeWorkspaceSnapshot
   const readArchiveTimestamps = options.readArchiveTimestamps
   const onSessionUnarchived = options.onSessionUnarchived
@@ -174,16 +177,25 @@ export function startWorkspaceSessionArchiveDom(
         if (workspaceId !== undefined) expandedByWorkspace.set(workspaceId, header.getAttribute('aria-expanded') !== 'false')
       }
       const openModalFor = (workspaceId: string): (() => void) => () => {
-        void refreshData(true).then(() => openArchiveModal(snapshot.byWorkspace.get(workspaceId) ?? [], {
-          dom,
-          remote,
-          adapterIdForSession,
-          t,
-          onChanged: () => { void refreshData() },
-          onSessionUnarchived,
-          ...(isPendingDeletion === undefined ? {} : { isPendingDeletion }),
-          ...(onCancelPendingDeletion === undefined ? {} : { onCancelPendingDeletion }),
-        }))
+        const load = refreshAdapters === undefined
+          ? refreshData(true)
+          : Promise.all([
+              refreshData(true),
+              Promise.resolve().then(() => refreshAdapters()).catch(() => undefined),
+            ])
+        void load.then(() => {
+          if (disposed) return
+          openArchiveModal(snapshot.byWorkspace.get(workspaceId) ?? [], {
+            dom,
+            remote,
+            adapterIdForSession,
+            t,
+            onChanged: () => { void refreshData() },
+            onSessionUnarchived,
+            ...(isPendingDeletion === undefined ? {} : { isPendingDeletion }),
+            ...(onCancelPendingDeletion === undefined ? {} : { onCancelPendingDeletion }),
+          })
+        })
       }
       const syncCollapsedEntry = (workspaceId: string, items: readonly ArchivedSessionItem[]): void => {
         // 折叠态且尚未挂载归档入口时无需向上查找容器或创建不可见节点；
@@ -911,10 +923,13 @@ interface ArchiveModalContext {
   readonly adapterIdForSession: (sessionId: string) => string | undefined
   readonly t: CodingNsTranslator
   readonly onChanged: () => void
+  readonly onItemRemoved?: (sessionId: string) => void
   readonly onSessionUnarchived: ((sessionId: string) => void | Promise<void>) | undefined
   readonly isPendingDeletion?: (sessionId: string) => boolean
   readonly onCancelPendingDeletion?: (sessionId: string, title: string) => Promise<{ readonly cancelled: boolean; readonly unarchived: boolean }>
 }
+
+const modalCleanups = new WeakMap<object, () => void>()
 
 function openArchiveModal(
   items: readonly ArchivedSessionItem[],
@@ -959,11 +974,17 @@ function openArchiveModal(
   const list = dom.createElement('div')
   Object.assign(list.style, { display: 'flex', flexDirection: 'column', gap: '4px' })
   let displayItems = items
+  const rowContext: ArchiveModalContext = {
+    ...context,
+    onItemRemoved: (sessionId) => {
+      displayItems = displayItems.filter((item) => item.sessionId !== sessionId)
+    },
+  }
   const render = (): void => {
     list.replaceChildren()
     const keyword = search.value.trim().toLocaleLowerCase()
     const filtered = displayItems.filter((item) => archiveItemDisplayTitle(item, t).toLocaleLowerCase().includes(keyword))
-    for (const item of filtered) list.appendChild(createArchiveRow(item, context))
+    for (const item of filtered) list.appendChild(createArchiveRow(item, rowContext))
     if (filtered.length === 0) {
       const empty = dom.createElement('p')
       empty.textContent = t('archive.empty')
@@ -982,13 +1003,21 @@ function openArchiveModal(
   overlay.appendChild(surface)
   dom.body.appendChild(overlay)
   render()
+  const unsubscribeAdapters = subscribeSessionAdapters(() => {
+    if (dom.querySelector(`[${WORKSPACE_SESSION_ARCHIVE_MODAL_ATTRIBUTE}]`) !== overlay) {
+      unsubscribeAdapters()
+      return
+    }
+    render()
+  })
+  modalCleanups.set(dom, unsubscribeAdapters)
   search.focus()
   void Promise.all([
     loadMissingSessionCreationTimes(items, context.remote.session),
     loadMissingSessionTitles(context.remote.session, items),
   ]).then(([creationTimes, projectedTitles]) => {
     if (creationTimes.size === 0 && projectedTitles.size === 0 || dom.querySelector(`[${WORKSPACE_SESSION_ARCHIVE_MODAL_ATTRIBUTE}]`) !== overlay) return
-    displayItems = items.map((item) => {
+    displayItems = displayItems.map((item) => {
       const createdAt = creationTimes.get(item.sessionId)
       const metadata = projectedTitles.get(item.sessionId)
       return {
@@ -1092,6 +1121,7 @@ function createArchiveRow(
         return
       }
       if (result.unarchived) {
+        context.onItemRemoved?.(item.sessionId)
         row.remove()
       } else {
         pendingBadge?.remove()
@@ -1202,6 +1232,7 @@ function createRestoreButton(
     restore.setAttribute('aria-label', t('archive.processing'))
     try {
       await unarchive({ sessionId: item.sessionId })
+      context.onItemRemoved?.(item.sessionId)
       row.remove()
       await onSessionUnarchived?.(item.sessionId)
       onChanged()
@@ -1291,6 +1322,11 @@ function formatArchiveTime(timestamp: number): string {
 }
 
 function closeArchiveModal(dom: Pick<Document, 'querySelector'>): void {
+  const cleanup = modalCleanups.get(dom)
+  if (cleanup !== undefined) {
+    modalCleanups.delete(dom)
+    cleanup()
+  }
   dom.querySelector<HTMLElement>(`[${WORKSPACE_SESSION_ARCHIVE_MODAL_ATTRIBUTE}]`)?.remove()
 }
 

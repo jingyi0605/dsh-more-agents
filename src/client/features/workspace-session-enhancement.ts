@@ -98,6 +98,10 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
           remote: context.services.remote,
           readNativeWorkspaceSnapshot: () => readNativeWorkspaceSnapshot(context.services.uiContext),
           readArchiveTimestamps: () => fetchArchiveTimestamps(context.services.rpc),
+          refreshAdapters: async () => {
+            const bindings = await fetchSessionAdapters(context.services.rpc)
+            if (archiveDom !== undefined) replaceSessionAdapters(bindings)
+          },
           locale: context.services.locale,
           isPendingDeletion: (sessionId) => sessionDeletionHandle?.coordinator.isQueued(sessionId) ?? false,
           onCancelPendingDeletion: (sessionId, title) => sessionDeletionHandle?.coordinator.cancelQueuedBySessionId(sessionId, title)
