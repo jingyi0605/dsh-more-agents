@@ -4,7 +4,7 @@ import { PEER_HOST_ERROR_CODES } from '../../../shared/contracts/peer-host.js'
 import { isPeerHostTransientStatus, PeerHostSessionError, PeerHostSessionService } from './peer-host-session.js'
 import { PeerHostStore } from './peer-host-store.js'
 import { peerHostSafeError } from './peer-host-diagnostics.js'
-import { isPeerHostHttpRoute } from '../../../shared/peer-host-http-routes.js'
+import { isCanonicalHttpPath, isPeerHostHttpRoute } from '../../../shared/peer-host-http-routes.js'
 import { isPeerHostRequestCancellation, throwIfPeerHostRequestAborted } from './peer-host-request-errors.js'
 // 保持已有导入入口兼容；路由表由发送端与目标端共同维护。
 export { PEER_HOST_HTTP_PROXY_RULES } from '../../../shared/peer-host-http-routes.js'
@@ -120,7 +120,11 @@ export class PeerHostHttpProxyService {
     readonly onFailure?: (error: unknown) => void
   }): Promise<{ readonly status: number; readonly headers: readonly [string, string][]; readonly body: string; readonly bodyBase64?: string }> {
     const path = typeof input.path === 'string' ? input.path : ''
-    if (!path.startsWith('/api/') || path.includes('://')) throw new PeerHostProxyError(PEER_HOST_ERROR_CODES.PROXY_PATH_NOT_ALLOWED, 'PeerHost 代理路径必须是固定 API 路径')
+    const queryIndex = path.indexOf('?')
+    const rawPathname = queryIndex < 0 ? path : path.slice(0, queryIndex)
+    if (!path.startsWith('/api/') || path.includes('://') || path.includes('#') || !isCanonicalHttpPath(rawPathname)) {
+      throw new PeerHostProxyError(PEER_HOST_ERROR_CODES.PROXY_PATH_NOT_ALLOWED, 'PeerHost 代理路径必须是固定 API 路径')
+    }
     const method = (input.method ?? 'GET').toUpperCase()
     const body = input.body === undefined ? undefined : String(input.body)
     if (body !== undefined && new TextEncoder().encode(body).byteLength > MAX_PROXY_BODY_BYTES) throw new PeerHostProxyError(PEER_HOST_ERROR_CODES.PROXY_PATH_NOT_ALLOWED, 'PeerHost 代理请求体过大')
@@ -178,7 +182,9 @@ function readScope(headers: Headers, peerHostId: string): HostScope {
 
 function parseProxyPath(rawUrl: string): URL {
   const url = new URL(rawUrl)
-  if (!url.pathname.startsWith('/api/')) throw new PeerHostProxyError(PEER_HOST_ERROR_CODES.PROXY_PATH_NOT_ALLOWED, 'PeerHost 代理路径不在 API 范围内')
+  if (url.hash !== '' || !isCanonicalHttpPath(url.pathname) || !url.pathname.startsWith('/api/')) {
+    throw new PeerHostProxyError(PEER_HOST_ERROR_CODES.PROXY_PATH_NOT_ALLOWED, 'PeerHost 代理路径不在 API 范围内')
+  }
   return url
 }
 
