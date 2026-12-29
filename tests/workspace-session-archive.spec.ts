@@ -9,6 +9,7 @@ import {
 } from '../data/build/dist/client/workspace-session-archive-dom.js'
 import {
   clearSessionAdapters,
+  publishSessionAdapter,
   replaceSessionAdapters,
 } from '../data/build/dist/client/session-adapter-cache.js'
 
@@ -379,6 +380,83 @@ test('归档入口使用 12px 文本，模态框为每个会话显示彩色 Agen
     { adapterId: 'claude-code', label: 'Claude Code', color: '#d97757', background: 'color-mix(in srgb, #d97757 14%, transparent)' },
     { adapterId: 'dsh', label: 'DeepSeek Harness', color: '#2563eb', background: 'color-mix(in srgb, #2563eb 14%, transparent)' },
   ])
+  controller.dispose()
+  clearSessionAdapters()
+})
+
+test('打开归档弹窗时自动刷新适配器映射，并在缓存异步更新时就地刷新标签且不复活已取消归档行', async () => {
+  clearSessionAdapters()
+  const header = workspaceHeader('workspace-a')
+  const more = new FakeArchiveElement('button')
+  more.textContent = '展开其余 2 个会话'
+  const group = new FakeArchiveElement('section')
+  group.append(header, more)
+  const document = new FakeArchiveDocument(group)
+  let refreshCalls = 0
+  const unarchived = []
+  const controller = startWorkspaceSessionArchiveDom({
+    document,
+    refreshAdapters: async () => {
+      refreshCalls += 1
+      replaceSessionAdapters([{ sessionId: 'archived-agy', adapterId: 'antigravity' }])
+    },
+    remote: {
+      workspace: {
+        async *follow() {
+          yield {
+            type: 'baseline',
+            value: {
+              items: [{ workspaceId: 'workspace-a', path: '/work', sessionIds: ['archived-agy', 'archived-late'] }],
+              archivedSessionIds: ['archived-agy', 'archived-late'],
+            },
+          }
+        },
+        async unarchiveSession({ sessionId }) {
+          unarchived.push(sessionId)
+        },
+      },
+      session: {
+        async list() {
+          return {
+            items: [
+              { sessionId: 'archived-agy', updatedAt: 2, cwd: '/work', projections: { values: { title: 'Antigravity 会话' } } },
+              { sessionId: 'archived-late', updatedAt: 1, cwd: '/work', projections: { values: { title: '后到达的 Codex 会话' } } },
+            ],
+          }
+        },
+      },
+    },
+  })
+
+  await nextArchiveTurn()
+  assert.equal(refreshCalls, 0)
+  const entry = group.children.find((child) => child.getAttribute(WORKSPACE_SESSION_ARCHIVE_ATTRIBUTE) !== null)
+  entry.listeners.get('click')()
+  await nextArchiveTurn()
+  await nextArchiveTurn()
+
+  assert.equal(refreshCalls, 1)
+  let badges = document.querySelectorAll(`[${WORKSPACE_SESSION_ARCHIVE_AGENT_ATTRIBUTE}]`)
+  assert.deepEqual(
+    badges.map((badge) => badge.getAttribute(WORKSPACE_SESSION_ARCHIVE_AGENT_ATTRIBUTE)),
+    ['antigravity', 'dsh'],
+  )
+
+  // Unarchive first row, then emit an async adapter update for the second row.
+  const overlay = document.querySelector(`[${WORKSPACE_SESSION_ARCHIVE_MODAL_ATTRIBUTE}]`)
+  const list = overlay.children[0].children[2]
+  const firstRestoreButton = list.children[0].children[1]
+  await firstRestoreButton.listeners.get('click')()
+  assert.deepEqual(unarchived, ['archived-agy'])
+
+  publishSessionAdapter('archived-late', 'codex')
+  badges = document.querySelectorAll(`[${WORKSPACE_SESSION_ARCHIVE_AGENT_ATTRIBUTE}]`)
+  assert.deepEqual(
+    badges.map((badge) => badge.getAttribute(WORKSPACE_SESSION_ARCHIVE_AGENT_ATTRIBUTE)),
+    ['codex'],
+    '异步更新适配器后应就地更新标签，且不能复活已取消归档的行',
+  )
+
   controller.dispose()
   clearSessionAdapters()
 })
