@@ -6,6 +6,7 @@ import type {
   CodingNsAgentPermissionResponse,
   CodingNsAgentQuestion,
   CodingNsAgentQuestionResponse,
+  CodingNsCliAttachment,
   CodingNsCliCapability,
   CodingNsCliModelCatalog,
   CodingNsCliTurnInput,
@@ -13,7 +14,7 @@ import type {
 import type { CodingNsCliDriver, CodingNsCliSessionProbeInput, CodingNsCliSessionProbeResult } from './driver.js'
 import { JsonRpcProcess, JsonRpcRequestError, type JsonRpcMessage } from './json-rpc-process.js'
 import { isWindowsBatchCommand } from './process-utils.js'
-import { detectBinary, emptyCatalog, isRecord, streamRpcRequest, usageChunk } from './rpc-driver-utils.js'
+import { detectBinary, emptyCatalog, isRecord, usageChunk } from './rpc-driver-utils.js'
 import { acpToolStatusFields, firstToolText, isToolRecord, serializeToolValue } from './tool-observation.js'
 import { buildAcpPromptBlocks } from './attachment-utils.js'
 import { acpBridgeMcpServers, connectorToken, cuaToken, scheduleToken, teamBridgeToken } from '../cli-bridge/injections.js'
@@ -116,6 +117,23 @@ export interface AcpCliDriverOptions {
   readonly onProcessExit?: (sessionId: string, runtimeId: string, reason: string) => void
   /** Close only the ACP process instance owned by a turn once its iterator finishes. */
   readonly closeSessionOnTurnEnd?: boolean
+  /**
+   * Whether the ACP server supports mid-turn steering by accepting a concurrent
+   * `session/prompt` on the active session (verified on Antigravity ACP 1.6.4+).
+   */
+  readonly supportsPromptSteer?: boolean
+  /** Grace window (ms) to wait for `session/cancel` to settle before closing a turn-owned process. */
+  readonly cancelGraceMs?: number
+  /** Bounded wait (ms) for a concurrent steered `session/prompt` to supersede or reject. */
+  readonly steerAckTimeoutMs?: number
+}
+
+const DEFAULT_ACP_CANCEL_GRACE_MS = 500
+const DEFAULT_ACP_STEER_ACK_TIMEOUT_MS = 500
+
+interface AcpActivePrompt {
+  readonly steer: (prompt: string, attachments?: readonly CodingNsCliAttachment[]) => Promise<void>
+  readonly waitSettled: (timeoutMs: number) => Promise<void>
 }
 
 /** Provider 逐请求用量的增量读取器；`take` 只返回自上次调用以来的新增请求。 */
@@ -153,6 +171,7 @@ interface AcpSession {
   readonly autoResolvedPermissions: Set<string>
   /** `session/load` 重放过的工具调用 ID；prompt 期间迟到的同 ID 通知属于历史，不能进入本回合。 */
   readonly replayedToolCallIds: Set<string>
+  activePrompt?: AcpActivePrompt | undefined
 }
 
 interface AcpPermissionRequest {
@@ -200,6 +219,9 @@ export class AcpCliDriver implements CodingNsCliDriver {
   private readonly onProcessStart: AcpCliDriverOptions['onProcessStart']
   private readonly onProcessExit: AcpCliDriverOptions['onProcessExit']
   private readonly closeSessionOnTurnEnd: boolean
+  private readonly supportsPromptSteer: boolean
+  private readonly cancelGraceMs: number
+  private readonly steerAckTimeoutMs: number
   private cachedBinary: string | null = null
   private readonly processes = new Set<JsonRpcProcess>()
   private readonly sessions = new Map<string, AcpSession>()
@@ -238,6 +260,9 @@ export class AcpCliDriver implements CodingNsCliDriver {
     this.onProcessStart = options.onProcessStart
     this.onProcessExit = options.onProcessExit
     this.closeSessionOnTurnEnd = options.closeSessionOnTurnEnd ?? false
+    this.supportsPromptSteer = options.supportsPromptSteer ?? false
+    this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_ACP_CANCEL_GRACE_MS
+    this.steerAckTimeoutMs = options.steerAckTimeoutMs ?? DEFAULT_ACP_STEER_ACK_TIMEOUT_MS
   }
 
   async detect(): Promise<{ installed: boolean; version: string | null; command: string | null }> {
@@ -354,16 +379,23 @@ export class AcpCliDriver implements CodingNsCliDriver {
     }
     let requestDone = true
     const followup = this.createPromptFollowup?.()
-    let stream: ReturnType<typeof streamRpcRequest> | undefined
+    let activePrompt: AcpActivePrompt | undefined
+    let stream: AsyncGenerator<AcpPromptStreamItem, unknown, void> | undefined
     try {
-      stream = streamRpcRequest(session.rpc, 'session/prompt', {
-        sessionId: providerSessionId,
-        prompt: await buildAcpPromptBlocks(input.prompt, input.attachments ?? []),
-      }, input.signal, {
-        dispose: false,
-        killOnAbort: false,
-        ...(followup === undefined ? {} : { waitAfterResponse: (response) => followup.waitAfterResponse(response) }),
-      })
+      const promptStream = createAcpPromptStream(
+        session.rpc,
+        providerSessionId,
+        await buildAcpPromptBlocks(input.prompt, input.attachments ?? []),
+        input.signal,
+        {
+          descriptorName: this.descriptor.name,
+          steerAckTimeoutMs: this.steerAckTimeoutMs,
+          ...(followup === undefined ? {} : { waitAfterResponse: (response) => followup.waitAfterResponse(response) }),
+        },
+      )
+      stream = promptStream.stream
+      activePrompt = promptStream.control
+      session.activePrompt = activePrompt
       let response: unknown
       while (true) {
         const next = await stream.next()
@@ -372,12 +404,21 @@ export class AcpCliDriver implements CodingNsCliDriver {
           requestDone = false
           break
         }
+        if (next.value.kind === 'usage') {
+          const enrichedSuperseded = this.enrichUsage?.(next.value.usage, input) ?? next.value.usage
+          latestUsage = mergeAcpUsageContext(enrichedSuperseded, latestUsage)
+          if (!isContextOnlyUsage(enrichedSuperseded)) {
+            yield enrichedSuperseded
+          }
+          continue
+        }
+        const message = next.value.message
         // load 重放过的工具调用在静默窗口之后仍可能迟到，属于历史，不属于本回合。
-        const replayedToolCallId = acpUpdateToolCallId(next.value)
+        const replayedToolCallId = acpUpdateToolCallId(message)
         if (replayedToolCallId !== undefined && session.replayedToolCallIds.has(replayedToolCallId)) continue
-        followup?.observe(next.value)
-        const rawChunk = acpPlanEvent(next.value, providerSessionId)
-          ?? acpMessageToChunk(next.value, input.signal?.aborted ?? false, this.readQuestionRequest, session.autoResolvedPermissions, this.permissionOptions)
+        followup?.observe(message)
+        const rawChunk = acpPlanEvent(message, providerSessionId)
+          ?? acpMessageToChunk(message, input.signal?.aborted ?? false, this.readQuestionRequest, session.autoResolvedPermissions, this.permissionOptions)
         const enrichedChunk = rawChunk?.type === 'usage' ? this.enrichUsage?.(rawChunk, input) ?? rawChunk : rawChunk
         const chunk = enrichedChunk === null ? null : decorateCodingNsSegmentEvent(enrichedChunk, input, segmentState, this.descriptor.id)
         if (chunk === null) continue
@@ -453,6 +494,7 @@ export class AcpCliDriver implements CodingNsCliDriver {
         yield { type: 'finish', reason: 'error', failure: failureFromUnknown(error) }
       }
     } finally {
+      if (session.activePrompt === activePrompt) session.activePrompt = undefined
       await stream?.return(undefined)
       // 回合中止（用户停止）或消费方提前关闭迭代器时，必须让 Provider 真正
       // 结束这条 prompt。`JsonRpcProcess` 在 abort 时补发的是 JSON-RPC 通用
@@ -468,6 +510,11 @@ export class AcpCliDriver implements CodingNsCliDriver {
           session.permissions.clear()
         }
         try { session.rpc.notify('session/cancel', { sessionId: providerSessionId }) } catch { /* 进程可能已退出 */ }
+        // `closeSessionOnTurnEnd` 紧接着就会销毁子进程；若当前 prompt 仍未结算，
+        // 给 ACP 进程一个有界宽限窗口把 `session/cancel` 传给共享 Language Server。
+        if (this.closeSessionOnTurnEnd && !session.rpc.isClosed && activePrompt !== undefined) {
+          await activePrompt.waitSettled(this.cancelGraceMs)
+        }
       }
     }
     } finally {
@@ -549,9 +596,32 @@ export class AcpCliDriver implements CodingNsCliDriver {
     if (session !== undefined) this.abandonSession(sessionKey, session, 'session closed')
   }
 
+  /** 读取当前活跃 ACP 会话的翻译目标语言，供插话附件引用文案沿用。 */
+  currentTranslationLanguage(sessionId: string): CodingNsCliTurnInput['translationLanguage'] {
+    return this.sessions.get(sessionId)?.currentInput.translationLanguage
+  }
+
+  /** 向支持并发 `session/prompt` 的运行中 ACP 会话发送实时插话。 */
+  async steerPrompt(sessionId: string, prompt: string, attachments?: readonly CodingNsCliAttachment[]): Promise<void> {
+    if (!this.supportsPromptSteer) {
+      throw createAcpNoActiveTurnError(`${this.descriptor.name} 未启用 ACP 运行中插话`)
+    }
+    const session = this.sessions.get(sessionId)
+    const active = session?.activePrompt
+    if (session === undefined || active === undefined || session.rpc.isClosed) {
+      throw createAcpNoActiveTurnError(`${this.descriptor.name} 当前没有运行中的可插话回合`)
+    }
+    await active.steer(prompt, attachments)
+  }
+
   async interrupt(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
     if (session === undefined || session.acpSessionId === '') return
+    if (this.supportsPromptSteer) {
+      try { session.rpc.notify('session/cancel', { sessionId: session.acpSessionId }) } catch { /* 进程可能已退出 */ }
+      await session.activePrompt?.waitSettled(this.cancelGraceMs)
+      return
+    }
     await session.rpc.request('session/cancel', { sessionId: session.acpSessionId }, { killOnAbort: false }).catch(() => undefined)
   }
 
@@ -970,4 +1040,186 @@ function readStandardQuestionRequest(message: JsonRpcMessage): AcpPendingQuestio
     questions: request.questions,
     respond: (response) => acpElicitationResponse(request, response),
   }
+}
+
+type AcpPromptStreamItem =
+  | { readonly kind: 'notification'; readonly message: JsonRpcMessage }
+  | { readonly kind: 'usage'; readonly usage: AcpUsageEvent }
+
+interface AcpPromptAttempt {
+  settled: boolean
+  result?: unknown
+  failure?: unknown
+  rollbackTarget?: AcpPromptAttempt | undefined
+  readonly done: Promise<void>
+}
+
+function createAcpNoActiveTurnError(message: string): Error {
+  return Object.assign(new Error(message), { code: 'CODINGNS_CLI_NO_ACTIVE_TURN' })
+}
+
+/**
+ * 驱动单轮 ACP `session/prompt` 流，并在支持并发插话的 Provider（如 Antigravity ACP）
+ * 上无缝将所有权交给后续插话的 `session/prompt` 请求。
+ */
+function createAcpPromptStream(
+  rpc: JsonRpcProcess,
+  providerSessionId: string,
+  initialPromptBlocks: readonly unknown[],
+  signal: AbortSignal | undefined,
+  options: {
+    readonly descriptorName: string
+    readonly steerAckTimeoutMs: number
+    readonly waitAfterResponse?: (response: unknown) => number | undefined
+  },
+): {
+  readonly stream: AsyncGenerator<AcpPromptStreamItem, unknown, void>
+  readonly control: AcpActivePrompt
+} {
+  const queue: AcpPromptStreamItem[] = []
+  let wake: (() => void) | undefined
+  let exitError: Error | undefined
+  let closed = false
+  const resume = (): void => {
+    wake?.()
+    wake = undefined
+  }
+  const removeListener = rpc.addNotificationListener((message) => {
+    queue.push({ kind: 'notification', message })
+    resume()
+  })
+  const removeExitListener = options.waitAfterResponse === undefined ? undefined : rpc.addExitListener((error) => {
+    exitError = error
+    resume()
+  })
+  if (options.waitAfterResponse !== undefined) signal?.addEventListener('abort', resume, { once: true })
+
+  let activeAttempt!: AcpPromptAttempt
+  const launchAttempt = (promptBlocks: readonly unknown[], rollbackTarget?: AcpPromptAttempt): AcpPromptAttempt => {
+    let resolveDone!: () => void
+    const done = new Promise<void>((resolve) => { resolveDone = resolve })
+    const attempt: AcpPromptAttempt = { settled: false, rollbackTarget, done }
+    activeAttempt = attempt
+    rpc.request('session/prompt', {
+      sessionId: providerSessionId,
+      prompt: promptBlocks,
+    }, {
+      ...(signal === undefined ? {} : { signal }),
+      killOnAbort: false,
+    }).then(
+      (value) => {
+        attempt.settled = true
+        attempt.result = value
+        resolveDone()
+        // Previous prompt settled after a steer took over: confirm takeover so
+        // later errors on the steered prompt surface normally, and preserve any
+        // per-step usage reported by the superseded response.
+        if (activeAttempt.rollbackTarget === attempt) activeAttempt.rollbackTarget = undefined
+        if (attempt !== activeAttempt) {
+          const supersededUsage = acpResponseUsage(value)
+          if (supersededUsage !== null) queue.push({ kind: 'usage', usage: supersededUsage })
+        }
+        resume()
+      },
+      (error: unknown) => {
+        attempt.settled = true
+        attempt.failure = error
+        resolveDone()
+        // If a steered prompt was rejected before the previous prompt settled
+        // (e.g. an older ACP server refusing concurrent prompts), restore the
+        // live previous attempt so the running turn stays intact.
+        if (attempt === activeAttempt && attempt.rollbackTarget !== undefined && !attempt.rollbackTarget.settled && !rpc.isClosed) {
+          activeAttempt = attempt.rollbackTarget
+          attempt.rollbackTarget = undefined
+        }
+        resume()
+      },
+    )
+    return attempt
+  }
+
+  launchAttempt(initialPromptBlocks)
+
+  const control: AcpActivePrompt = {
+    async steer(prompt: string, attachments?: readonly CodingNsCliAttachment[]): Promise<void> {
+      if (closed || activeAttempt.settled || rpc.isClosed || signal?.aborted) {
+        throw createAcpNoActiveTurnError(`${options.descriptorName} 当前没有运行中的可插话回合`)
+      }
+      const promptBlocks = await buildAcpPromptBlocks(prompt, attachments ?? [])
+      if (closed || activeAttempt.settled || rpc.isClosed || signal?.aborted) {
+        throw createAcpNoActiveTurnError(`${options.descriptorName} 回合在插话送达前已结束`)
+      }
+      const previous = activeAttempt
+      const next = launchAttempt(promptBlocks, previous)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          previous.done,
+          next.done,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, options.steerAckTimeoutMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+      if (next.failure !== undefined && (activeAttempt !== next || rpc.isClosed)) {
+        const reason = next.failure instanceof Error ? next.failure.message : String(next.failure)
+        throw createAcpNoActiveTurnError(`${options.descriptorName} 当前回合无法接收运行中插话：${reason}`)
+      }
+    },
+    async waitSettled(timeoutMs: number): Promise<void> {
+      if (activeAttempt.settled || rpc.isClosed) return
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          activeAttempt.done,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    },
+  }
+
+  const stream = (async function* (): AsyncGenerator<AcpPromptStreamItem, unknown, void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      while (true) {
+        if (queue.length > 0) {
+          yield queue.shift()!
+          continue
+        }
+        let wait: number | undefined
+        if (activeAttempt.settled) {
+          if (activeAttempt.failure !== undefined) throw activeAttempt.failure
+          wait = options.waitAfterResponse?.(activeAttempt.result)
+          if (wait === undefined || wait <= 0) break
+          signal?.throwIfAborted()
+          if (exitError !== undefined) throw exitError
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve
+          if (wait !== undefined && Number.isFinite(wait)) timer = setTimeout(resume, wait)
+        })
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+      }
+      return activeAttempt.result
+    } finally {
+      closed = true
+      if (timer !== undefined) clearTimeout(timer)
+      if (options.waitAfterResponse !== undefined) signal?.removeEventListener('abort', resume)
+      removeExitListener?.()
+      removeListener()
+    }
+  })()
+
+  return { stream, control }
 }
