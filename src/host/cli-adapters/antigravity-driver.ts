@@ -2,7 +2,7 @@ import { spawn, spawnSync, type SpawnOptions } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
-import type { CodingNsAgentEvent, CodingNsAgentPermissionResponse, CodingNsAgentQuestionResponse, CodingNsAgentToolEvent, CodingNsCliAdapterDescriptor, CodingNsCliModelCatalog, CodingNsCliTurnInput } from '../../shared/contracts/cli-adapter.js'
+import type { CodingNsAgentEvent, CodingNsAgentPermissionResponse, CodingNsAgentQuestionResponse, CodingNsAgentToolEvent, CodingNsCliAdapterDescriptor, CodingNsCliAttachment, CodingNsCliModelCatalog, CodingNsCliTurnInput } from '../../shared/contracts/cli-adapter.js'
 import { isAntigravityOrchestratorModel, readAntigravityOrchestratorSelection } from '../../shared/contracts/antigravity-orchestrator.js'
 import type { CodingNsCliDriver, CodingNsExternalBackgroundTaskEvent } from './driver.js'
 import { AcpCliDriver, type AcpPendingQuestionRequest } from './acp-cli-driver.js'
@@ -210,7 +210,7 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
     id: 'antigravity',
     name: 'Antigravity',
     protocol: 'stream-json',
-    capabilities: ['models', 'stream', 'resume', 'interrupt', 'tool-events', 'reasoning', 'permission', 'questions'],
+    capabilities: ['models', 'stream', 'resume', 'interrupt', 'steer', 'tool-events', 'reasoning', 'permission', 'questions'],
   }
 
   constructor(options: AntigravityDriverOptions = {}) {
@@ -218,7 +218,7 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
       id: 'antigravity',
       name: 'Antigravity',
       protocol: 'stream-json',
-      capabilities: ['models', 'stream', 'resume', 'interrupt', 'tool-events', 'reasoning', 'permission', 'questions'],
+      capabilities: ['models', 'stream', 'resume', 'interrupt', 'steer', 'tool-events', 'reasoning', 'permission', 'questions'],
     }, {
       binaries: options.binaries ?? ['agy'],
       versionArgs: ['--version'],
@@ -251,7 +251,8 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
       },
       recoverAuthentication: ({ rpc, input }) => this.recoverNativeAuthentication(rpc, input as AntigravityTurnInput),
       configureSession: (rpc, sessionId, input, openedSession) => this.configureAcpSession(rpc, sessionId, input, openedSession),
-      capabilities: ['stream', 'resume', 'interrupt', 'tool-events', 'permission', 'questions'],
+      capabilities: ['stream', 'resume', 'interrupt', 'steer', 'tool-events', 'permission', 'questions'],
+      supportsPromptSteer: true,
       permissionOptions: 'once',
       createPromptFollowup: createAntigravityPromptFollowup,
       // agy 的 session/load 会把整段历史（工具调用、推理、正文）当成 session/update 重放，
@@ -420,6 +421,16 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
 
   respondQuestion(sessionId: string, response: CodingNsAgentQuestionResponse): void {
     this.acp.respondQuestion(sessionId, response)
+  }
+
+  async steer(sessionId: string, prompt: string, attachments?: readonly CodingNsCliAttachment[]): Promise<void> {
+    const items = attachments ?? []
+    const formattedPrompt = promptWithAttachmentPaths(
+      prompt,
+      items.filter((attachment) => attachment.kind !== 'image'),
+      this.acp.currentTranslationLanguage(sessionId),
+    )
+    await this.acp.steerPrompt(sessionId, formattedPrompt, items.filter((attachment) => attachment.kind === 'image'))
   }
 
   async interrupt(sessionId: string): Promise<void> {
