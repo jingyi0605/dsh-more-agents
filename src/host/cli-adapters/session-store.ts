@@ -28,6 +28,15 @@ const MAX_SESSION_TITLE_CHARS = 240
 const CLI_SESSIONS_FILENAME = 'cli-sessions.json'
 
 /**
+ * Host-internal event emitted only when a DSH session is permanently deleted or moved to Trash.
+ * Never couple `CodingNsCliSessionStore.remove()` to DSH's `api-session/removed`, which also
+ * fires whenever an archived/idle live session handle is evicted from memory.
+ */
+export const CODINGNS_CLI_SESSION_REMOVED_EVENT = 'codingns/cli-session-removed'
+/** Host-internal event emitted when a trashed session's CLI adapter record is restored. */
+export const CODINGNS_CLI_SESSION_RESTORED_EVENT = 'codingns/cli-session-restored'
+
+/**
  * 可替换的会话持久化后端。
  *
  * 生产环境落盘到本插件独立状态目录下的 `cli-sessions.json`，避免海量历史索引
@@ -417,6 +426,18 @@ export class CodingNsCliSessionStore {
   /** 彻底删除已移除会话的外部适配器索引。 */
   remove(sessionId: string): boolean {
     if (!this.records.delete(sessionId)) return false
+    this.schedulePersist()
+    return true
+  }
+
+  /** 将从回收站恢复的会话记录重新载入内存索引并同步落盘。 */
+  restore(value: unknown): boolean {
+    if (!isRecord(value) || typeof value.dshSessionId !== 'string' || value.dshSessionId.trim() === '') return false
+    const sessionId = value.dshSessionId
+    const previous = this.records.get(sessionId)
+    this.hydrateRecord(value, true)
+    const next = this.records.get(sessionId)
+    if (next === undefined || (previous !== undefined && sameRecord(previous, next))) return false
     this.schedulePersist()
     return true
   }

@@ -9,7 +9,11 @@ import {
   type SessionDeletionStatusRequest,
 } from '../../shared/contracts/session-deletion.js'
 import { SessionDeletionService } from '../session-deletion/service.js'
-import { removeCliSessionRecordFromFile, resolveCliSessionsFilePath } from '../cli-adapters/session-store.js'
+import {
+  CODINGNS_CLI_SESSION_REMOVED_EVENT,
+  removeCliSessionRecordFromFile,
+  resolveCliSessionsFilePath,
+} from '../cli-adapters/session-store.js'
 import type { CodingNsHostServices } from './types.js'
 import { resolveStateDirectory } from '../state-directory.js'
 
@@ -50,19 +54,25 @@ export function createSessionDeletionFeature(
         },
         onSessionRemoved: async (sessionId) => {
           const settingsScope = context.services.settings
-          if (settingsScope === undefined) return
-          try {
-            const current = settingsScope.get()
-            const cliSessions = current.cliSessions
-            if (Array.isArray(cliSessions) && cliSessions.some((item) => item.dshSessionId === sessionId)) {
-              await settingsScope.update({
-                cliSessions: cliSessions.filter((item) => item.dshSessionId !== sessionId),
-              })
+          if (settingsScope !== undefined) {
+            try {
+              const current = settingsScope.get()
+              const cliSessions = current.cliSessions
+              if (Array.isArray(cliSessions) && cliSessions.some((item) => item.dshSessionId === sessionId)) {
+                await settingsScope.update({
+                  cliSessions: cliSessions.filter((item) => item.dshSessionId !== sessionId),
+                })
+              }
+            } catch {
+              // Never fail deletion completion if optional adapter index update rejects.
             }
-          } catch {
-            // Never fail deletion completion if optional adapter index update rejects.
           }
           await removeCliSessionRecordFromFile(resolveCliSessionsFilePath(stateDirectory), sessionId).catch(() => false)
+          try {
+            context.services.events?.emit?.(CODINGNS_CLI_SESSION_REMOVED_EVENT, sessionId)
+          } catch {
+            // Best-effort in-memory sessionStore sync; disk index was already updated.
+          }
           try {
             const target = context.services.rpc.resolve('peerHost/deleteCrossHostBinding')
             if (target !== null) await target.handler(target.action, { uiSessionId: sessionId })

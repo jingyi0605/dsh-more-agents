@@ -41,7 +41,14 @@ import { DoubaoAppDriver } from './doubao-driver.js'
 import { CodingNsCliAdapterRegistry } from './registry.js'
 import { CliManagementService } from './management.js'
 import { CliUpdateCheckService, type CliUpdateCheckOptions } from './update-check.js'
-import { CodingNsCliSessionStore, createFileCliSessionPersistence, resolveCliSessionsFilePath } from './session-store.js'
+import {
+  CODINGNS_CLI_SESSION_REMOVED_EVENT,
+  CODINGNS_CLI_SESSION_RESTORED_EVENT,
+  CodingNsCliSessionStore,
+  createFileCliSessionPersistence,
+  resolveCliSessionsFilePath,
+} from './session-store.js'
+import { createArchivedSessionAdapterBackfill } from './archived-session-backfill.js'
 import { CodingNsDshMessageProjector } from './dsh-message-projector.js'
 import { join } from 'node:path'
 import { CommandCodeSubscriptionService } from './command-code-subscription.js'
@@ -281,13 +288,27 @@ export function createCliAdaptersFeature(options: {
           ...(context.services.settings === undefined ? {} : { settings: context.services.settings }),
           ...(filePersistence === undefined ? {} : { persistence: filePersistence }),
         })
+      const nativeSessions = context.services.nativeSessions
+      const archivedAdapterBackfill = createArchivedSessionAdapterBackfill({
+        dshContext: context.services.dshContext,
+        nativeSessions,
+        sessionStore,
+      })
+      context.resources.add(() => archivedAdapterBackfill.dispose())
+      archivedAdapterBackfill.schedule()
       if (typeof context.services.events?.on === 'function') {
-        const disposeRemoved = context.services.events.on('api-session/removed', (removedId: unknown) => {
-          if (typeof removedId === 'string' && removedId !== '') sessionStore.remove(removedId)
+        const disposeRemoved = context.services.events.on(CODINGNS_CLI_SESSION_REMOVED_EVENT, (removedId: unknown) => {
+          if (typeof removedId === 'string' && removedId !== '') {
+            sessionStore.remove(removedId)
+            archivedAdapterBackfill.forget(removedId)
+          }
         })
         if (typeof disposeRemoved === 'function') context.resources.add(() => { (disposeRemoved as () => void)() })
+        const disposeRestored = context.services.events.on(CODINGNS_CLI_SESSION_RESTORED_EVENT, (restored: unknown) => {
+          sessionStore.restore(restored)
+        })
+        if (typeof disposeRestored === 'function') context.resources.add(() => { (disposeRestored as () => void)() })
       }
-      const nativeSessions = context.services.nativeSessions
       if (context.services.dshContext !== undefined && context.services.dshVersion !== undefined) {
         const performance = createDshCapabilityRegistry(context.services.dshVersion, 'host', context.services.dshContext)
           .getProfile(context.services.dshContext).capabilities.get('session.external-performance')?.value as SessionPerformanceAdapter | undefined
@@ -784,7 +805,8 @@ export function createCliAdaptersFeature(options: {
           }
           case 'session/list': return registry.listSessions(readSessionListOptions(payload))
           case 'session/adapter-map':
-            // 列表查询只返回持久化索引，不能触发会话加载或历史解析。
+            // 列表查询只返回持久化索引，不能触发全量会话加载；仅对缺失索引的已归档会话做一次性只读回填。
+            await archivedAdapterBackfill.syncNow(signal)
             return activeAgentRoles() === undefined
               ? sessionStore.adapterBindings().map(({ roleSnapshot: _roleSnapshot, ...binding }) => binding)
               : sessionStore.adapterBindings()

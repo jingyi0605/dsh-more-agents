@@ -220,7 +220,7 @@ async function findPersistedLogPath(dshContext: unknown, sessionId: string): Pro
  * 按 RFC 8878 边界解包 DSH 多帧拼接的 `.jsonl.zstd` 会话日志。
  * 若末尾存在未写完的截断帧，保留前面所有完整帧而不整份失败。
  */
-function decodeZstdLog(bytes: Buffer): string {
+export function decodeZstdLog(bytes: Buffer): string {
   const chunks: Buffer[] = []
   let offset = 0
   while (offset + 4 <= bytes.length) {

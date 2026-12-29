@@ -14,7 +14,12 @@ import {
   type SessionCleanupStartTrashRequest,
   type SessionCleanupTrashRequest,
 } from '../../shared/contracts/session-cleanup.js'
-import { readCliSessionRecordsFromFile, resolveCliSessionsFilePath } from '../cli-adapters/session-store.js'
+import {
+  CODINGNS_CLI_SESSION_REMOVED_EVENT,
+  CODINGNS_CLI_SESSION_RESTORED_EVENT,
+  readCliSessionRecordsFromFile,
+  resolveCliSessionsFilePath,
+} from '../cli-adapters/session-store.js'
 import { SessionCleanupService } from '../session-cleanup/service.js'
 import type { ExternalCleanupEnv } from '../session-cleanup/external/types.js'
 import { deriveCallerKey } from './session-deletion.js'
@@ -75,10 +80,22 @@ export function createSessionCleanupFeature(
             }
           }
           try {
+            context.services.events?.emit?.(CODINGNS_CLI_SESSION_REMOVED_EVENT, sessionId)
+          } catch {
+            // Best-effort in-memory sessionStore sync; disk index was already updated.
+          }
+          try {
             const target = context.services.rpc.resolve('peerHost/deleteCrossHostBinding')
             if (target !== null) await target.handler(target.action, { uiSessionId: sessionId })
           } catch {
             // PeerHost module may be disabled.
+          }
+        },
+        onCliSessionRestored: (record) => {
+          try {
+            context.services.events?.emit?.(CODINGNS_CLI_SESSION_RESTORED_EVENT, record)
+          } catch {
+            // Best-effort in-memory sessionStore sync; disk index was already updated.
           }
         },
         emitNativeRemoved: (sessionId) => {
