@@ -256,7 +256,7 @@ test('credential broker ignores abrupt client socket resets and executes single-
   resetClient.write(`${execPayload}\n`)
   await new Promise((resolve) => setTimeout(resolve, 30))
   assert.equal(spawnCount, 1)
-  if (typeof resetClient.resetAndDestroy === 'function') resetClient.resetAndDestroy()
+  if (!env.endpoint.startsWith('unix:') && typeof resetClient.resetAndDestroy === 'function') resetClient.resetAndDestroy()
   else resetClient.destroy()
   await new Promise((resolve) => setTimeout(resolve, 30))
   releasePendingChild?.()
