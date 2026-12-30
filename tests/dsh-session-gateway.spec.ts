@@ -499,3 +499,157 @@ test('DSH Session 发送失败会收敛物理线路，并向对端说明原因',
     client.close()
   }
 })
+
+test('DSH Gateway 在 handleMessage 与 handleWindow 抛错时收敛流且不产生 unhandledRejection', async (t) => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => { process.off('unhandledRejection', onUnhandled) })
+
+  const [hostCarrier, clientCarrier] = carrierPair()
+  const scope = { hostId: 'h1', kind: 'local' as const }
+  const hostSession = new DshSession({ carrier: hostCarrier.carrier, role: 'host', generation: '1', hostScope: scope })
+  const clientSession = new DshSession({ carrier: clientCarrier.carrier, role: 'client', generation: '1', hostScope: scope })
+  const cancelledStreams: string[] = []
+  const gateway = new DshGateway({
+    carrier: hostCarrier.carrier,
+    session: hostSession,
+    generation: '1',
+    hostScope: scope,
+    maxStreams: 1,
+    features: [{
+      channel: 'rpc',
+      operation: 'interactive',
+      async handleWindow() {
+        throw new Error('window exploded')
+      },
+      async handleMessage(_context, envelope) {
+        if (envelope.type === 'stream.cancel') {
+          cancelledStreams.push(envelope.streamId)
+          if (envelope.streamId === 's-msg') {
+            // 即使清理回调自身再次抛错，也必须安全收敛并回发 STREAM_FAILED。
+            throw new Error('cleanup exploded')
+          }
+          return
+        }
+        throw new Error('message exploded')
+      },
+    }],
+  })
+  const replies: DshEnvelope[] = []
+  gateway.start()
+  clientSession.start()
+  await clientSession.waitReady()
+  clientSession.subscribe((envelope) => replies.push(envelope))
+
+  const sendFrame = (streamId: string, type: string, sequence: number): void => {
+    clientSession.send({
+      version: 1,
+      messageId: `${streamId}-${type}-${sequence}`,
+      streamId,
+      channel: 'rpc',
+      type,
+      sequence,
+      generation: '1',
+      hostScope: scope,
+      meta: type === 'stream.open' ? { operation: 'interactive' } : {},
+    })
+  }
+
+  sendFrame('s-window', 'stream.open', 1)
+  await new Promise((resolve) => setImmediate(resolve))
+  sendFrame('s-window', 'stream.window', 2)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  // handleWindow 抛错后必须通知 feature 清理资源、回发 STREAM_FAILED 并释放流配额。
+  assert.deepEqual(cancelledStreams, ['s-window'])
+  assert.ok(replies.some((item) => item.streamId === 's-window' && item.type === 'stream.error' && item.meta.errorCode === 'STREAM_FAILED'))
+
+  sendFrame('s-msg', 'stream.open', 3)
+  await new Promise((resolve) => setImmediate(resolve))
+  sendFrame('s-msg', 'rpc.chunk', 4)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  assert.deepEqual(cancelledStreams, ['s-window', 's-msg'])
+  assert.ok(replies.some((item) => item.streamId === 's-msg' && item.type === 'stream.error' && item.meta.errorCode === 'STREAM_FAILED'))
+
+  // 再次打开流确认配额未被泄漏。
+  sendFrame('s-after', 'stream.open', 5)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.ok(replies.some((item) => item.streamId === 's-after' && item.type === 'stream.accepted'))
+  assert.equal(unhandled.length, 0)
+
+  await gateway.close()
+  clientSession.close()
+  hostSession.close()
+})
+
+test('DSH Gateway 在 session 关闭后收到帧或异常路径发送失败时不产生 unhandledRejection', async (t) => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => { process.off('unhandledRejection', onUnhandled) })
+
+  const [hostCarrier] = carrierPair()
+  const scope = { hostId: 'h1', kind: 'local' as const }
+  let subscriber: ((envelope: DshEnvelope) => void) | undefined
+  let sessionState: 'ready' | 'closed' = 'ready'
+  let failHandleStream!: (error: Error) => void
+  const handleStreamPending = new Promise<void>((_, reject) => { failHandleStream = reject })
+
+  const fakeSession = {
+    generation: '1',
+    get state() { return sessionState },
+    start() {},
+    close() { sessionState = 'closed' },
+    subscribe(listener: (envelope: DshEnvelope) => void) {
+      subscriber = listener
+      return () => { subscriber = undefined }
+    },
+    send() {
+      if (sessionState === 'closed') throw new Error('DSH Session 已关闭')
+    },
+  } as unknown as DshSession
+
+  const gateway = new DshGateway({
+    carrier: hostCarrier.carrier,
+    session: fakeSession,
+    generation: '1',
+    hostScope: scope,
+    features: [{
+      channel: 'rpc',
+      operation: 'slow-fail',
+      handleStream: () => handleStreamPending,
+    }],
+  })
+  gateway.start()
+
+  const baseEnvelope = (overrides: Partial<DshEnvelope>): DshEnvelope => ({
+    version: 1,
+    messageId: 'm-1',
+    streamId: 's-1',
+    channel: 'rpc',
+    type: 'stream.open',
+    sequence: 1,
+    generation: '1',
+    hostScope: scope,
+    meta: { operation: 'slow-fail' },
+    ...overrides,
+  })
+
+  // 先打开一个流，然后关闭 session，再让 openStream 的 handleStream 抛错进入 sendError 路径。
+  subscriber?.(baseEnvelope({ streamId: 's-open', messageId: 'm-open' }))
+  await new Promise((resolve) => setImmediate(resolve))
+  sessionState = 'closed'
+  failHandleStream(new Error('stream aborted after close'))
+
+  // session 已关闭后继续投递各种帧（作用域过期、未知流、cancel、open），均不应抛未处理拒绝。
+  subscriber?.(baseEnvelope({ streamId: 's-stale', generation: 'stale-gen', messageId: 'm-stale' }))
+  subscriber?.(baseEnvelope({ streamId: 's-missing', type: 'rpc.chunk', messageId: 'm-missing' }))
+  subscriber?.(baseEnvelope({ streamId: 's-cancel', type: 'stream.cancel', messageId: 'm-cancel' }))
+  subscriber?.(baseEnvelope({ streamId: 's-after-close', type: 'stream.open', messageId: 'm-after' }))
+
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(unhandled.length, 0)
+  await gateway.close()
+})
