@@ -12,7 +12,7 @@ import { CodingNsRpcError } from './rpc-table.js'
 import type { DshHostSettingsScope } from '../dsh-capabilities/host/config-forms-adapter.js'
 import { createLoginAttemptContext, LoginAttemptGuard, type LoginAttemptContext } from './login-attempt-guard.js'
 import { hostBrowserText, resolveAcceptLanguageLocale, resolveHostPushLocale, type HostLocale } from './browser-text.js'
-import { isPeerHostHttpRoute } from '../shared/peer-host-http-routes.js'
+import { isCanonicalHttpPath, isPeerHostHttpRoute } from '../shared/peer-host-http-routes.js'
 import { resolveStateDirectory } from './state-directory.js'
 
 export interface LanAccessDshStream {
@@ -318,15 +318,29 @@ export class LanAccessDshProxy {
       localSocket.destroy()
       return
     }
+    let clientClosed = false
     active.sockets.add(localSocket)
-    const removeLocal = (): void => { active.sockets.delete(localSocket) }
-    localSocket.once('close', removeLocal)
-    localSocket.once('error', removeLocal)
     if (typeof (localSocket as unknown as { on?: unknown }).on !== 'function') {
+      let dshSocketRef: LanAccessDshStream | null = null
+      const closeFake = (): void => {
+        clientClosed = true
+        active.sockets.delete(localSocket)
+        if (dshSocketRef !== null) {
+          active.sockets.delete(dshSocketRef)
+          dshSocketRef.destroy()
+          dshSocketRef = null
+        }
+      }
+      localSocket.once('close', closeFake)
+      localSocket.once('error', closeFake)
       this.runtime.connect(active.config.dshPort, (dshSocket) => {
-        if (active.state !== 'listening') { dshSocket.destroy(); localSocket.destroy(); return }
+        if (active.state !== 'listening' || clientClosed) { dshSocket.destroy(); localSocket.destroy(); return }
+        dshSocketRef = dshSocket
         active.sockets.add(dshSocket)
-        dshSocket.once('close', () => active.sockets.delete(dshSocket))
+        dshSocket.once('close', () => {
+          active.sockets.delete(dshSocket)
+          if (dshSocketRef === dshSocket) dshSocketRef = null
+        })
         localSocket.pipe(dshSocket)
         dshSocket.pipe(localSocket)
       }, (error) => localSocket.destroy(error))
@@ -335,21 +349,104 @@ export class LanAccessDshProxy {
 
     const localAddress = isLoopbackSocket(localSocket)
     const upstream = new PassThrough()
+    let dshSocketRef: LanAccessDshStream | null = null
+    let requestTransformRef: LanAccessDshRequestTransform | null = null
+    let observerRef: LanAccessDshUpgradeResponseObserver | null = null
+    let tornDown = false
+
+    const teardown = (destroyClient: boolean, error?: Error): void => {
+      if (tornDown) return
+      tornDown = true
+      clientClosed = true
+      active.sockets.delete(localSocket)
+      if (dshSocketRef !== null) {
+        const socket = dshSocketRef
+        dshSocketRef = null
+        active.sockets.delete(socket)
+        socket.destroy()
+      }
+      if (observerRef !== null) {
+        const observer = observerRef
+        observerRef = null
+        observer.destroy()
+      }
+      if (requestTransformRef !== null) {
+        const transform = requestTransformRef
+        requestTransformRef = null
+        transform.destroy()
+      }
+      upstream.destroy()
+      authTransform.destroy()
+      if (destroyClient) localSocket.destroy(error)
+    }
+
     const authTransform = new LanAccessDshAuthTransform(
       localSocket,
       (request) => this.authorize(request, localAddress, localSocket),
-      () => this.runtime.connect(active.config.dshPort, (dshSocket) => {
-        if (active.state !== 'listening') { dshSocket.destroy(); localSocket.destroy(); return }
-        active.sockets.add(dshSocket)
-        const removeDsh = (): void => { active.sockets.delete(dshSocket) }
-        dshSocket.once('close', removeDsh)
-        dshSocket.once('error', removeDsh)
-        const requestTransform = new LanAccessDshRequestTransform(`127.0.0.1:${active.config.dshPort}`, active.upstreamCookie ?? null)
-        upstream.pipe(requestTransform as unknown as NodeJS.WritableStream)
-        requestTransform.pipe(dshSocket as unknown as NodeJS.WritableStream)
-        dshSocket.pipe(localSocket)
-      }, (error) => localSocket.destroy(error)),
+      (upgraded) => {
+        if (active.state !== 'listening' || clientClosed || tornDown) {
+          teardown(true)
+          return
+        }
+        this.runtime.connect(active.config.dshPort, (dshSocket) => {
+          if (active.state !== 'listening' || clientClosed || tornDown) {
+            dshSocket.destroy()
+            teardown(true)
+            return
+          }
+          dshSocketRef = dshSocket
+          active.sockets.add(dshSocket)
+          const onDshClose = (): void => {
+            active.sockets.delete(dshSocket)
+            if (dshSocketRef === dshSocket) dshSocketRef = null
+            if (upgraded) authTransform.rejectUpgrade()
+          }
+          const onDshError = (error: unknown): void => {
+            active.sockets.delete(dshSocket)
+            if (dshSocketRef === dshSocket) dshSocketRef = null
+            if (upgraded) authTransform.rejectUpgrade()
+            teardown(true, error instanceof Error ? error : new Error(String(error)))
+          }
+          dshSocket.once('close', onDshClose)
+          dshSocket.once('error', onDshError)
+          const requestTransform = new LanAccessDshRequestTransform(`127.0.0.1:${active.config.dshPort}`, active.upstreamCookie ?? null)
+          requestTransformRef = requestTransform
+          requestTransform.once('error', (error: Error) => teardown(true, error))
+          upstream.pipe(requestTransform as unknown as NodeJS.WritableStream)
+          requestTransform.pipe(dshSocket as unknown as NodeJS.WritableStream)
+          if (upgraded) {
+            const observer = new LanAccessDshUpgradeResponseObserver(
+              () => authTransform.confirmUpgrade(),
+              () => authTransform.rejectUpgrade(),
+              () => {
+                // 完整送达非 101 拒绝响应后关闭上游 keep-alive 连接，释放资源。
+                if (dshSocketRef === dshSocket) {
+                  dshSocketRef = null
+                  active.sockets.delete(dshSocket)
+                  dshSocket.destroy()
+                }
+              },
+              () => teardown(true),
+            )
+            observerRef = observer
+            observer.once('error', (error: Error) => teardown(true, error))
+            dshSocket.pipe(observer as unknown as LanAccessDshStream)
+            observer.pipe(localSocket as unknown as NodeJS.WritableStream)
+          } else {
+            dshSocket.pipe(localSocket)
+          }
+        }, (error) => {
+          if (upgraded) authTransform.rejectUpgrade()
+          teardown(true, error)
+        })
+      },
+      () => teardown(true),
     )
+
+    localSocket.once('close', () => teardown(false))
+    localSocket.once('error', () => teardown(false))
+    authTransform.once('error', (error: Error) => teardown(true, error))
+    upstream.once('error', (error: Error) => teardown(true, error))
     localSocket.pipe(authTransform as unknown as LanAccessDshStream)
     authTransform.pipe(upstream)
   }
@@ -374,6 +471,7 @@ export class LanAccessDshProxy {
   }
 
   private authorizeWithoutMcp(request: ParsedLanRequest, localAddress: boolean, localSocket: LanAccessDshStream): Uint8Array | 'pass' | Promise<Uint8Array | 'pass'> {
+    if (!isCanonicalHttpPath(request.path, { allowTrailingSlash: true })) return loginResponse(400, 'Bad Request')
     const config = this.loginConfig
     // 登录页与登录错误按浏览器自己的语言渲染；DSH 只支持 zh/en，其它语言回退中文。
     const locale = resolveAcceptLanguageLocale(request.headers['accept-language'])
@@ -533,6 +631,12 @@ export class LanAccessDshProxy {
   }
 }
 
+/** 允许保留 WebSocket Upgrade 语义的固定规范路径；普通 HTTP 路由绝不进入帧透传。 */
+export function isAllowedWebSocketUpgradePath(path: string): boolean {
+  if (!isCanonicalHttpPath(path)) return false
+  return path === '/ws' || path.startsWith('/ws/') || path === '/api/remote.mux'
+}
+
 /**
  * PeerHost 出站请求允许访问的固定路由白名单。
  *
@@ -540,6 +644,7 @@ export class LanAccessDshProxy {
  * 避免把路径判定和签名校验混在一起，也避免把整个 LAN API 变成公开入口。
  */
 export function isPeerHostRouteRequest(request: LanAccessDshPwaRequest): boolean {
+  if (!isCanonicalHttpPath(request.path)) return false
   // WebSocket 只在目标入口鉴权，HTTP 则必须与发送端代理使用同一份规则。
   if (request.path === '/ws' || request.path.startsWith('/ws/')) return request.method.toUpperCase() === 'GET'
   return isPeerHostHttpRoute(request.method, request.path)
@@ -744,48 +849,591 @@ function readRemoteAddress(socket: LanAccessDshStream): string | undefined {
   return typeof remoteAddress === 'string' ? remoteAddress : undefined
 }
 
-/** 在 TCP 转发前完成登录校验；未通过时直接向局域网客户端返回页面/错误。 */
-class LanAccessDshAuthTransform extends Transform {
+const HTTP_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u
+const HTTP_VERSION_PATTERN = /^HTTP\/1\.[01]$/u
+const MAX_AUTH_FORM_BODY_BYTES = 64 * 1024
+const MAX_UPGRADE_PENDING_BUFFER_BYTES = 64 * 1024
+const SINGLE_VALUE_HEADERS = new Set(['host', 'origin', 'sec-fetch-site', 'authorization'])
+
+interface ParsedHttpHead {
+  readonly method: string
+  readonly path: string
+  readonly query?: string
+  readonly headers: Record<string, string>
+  readonly contentLength: number
+  readonly chunked: boolean
+  readonly upgrade: boolean
+}
+
+function parseHttpRequestHead(head: Uint8Array): ParsedHttpHead | { readonly status: number; readonly message: string } {
+  const text = decodeLatin1(head)
+  const lines = text.split('\r\n')
+  const requestLine = lines[0] ?? ''
+  const parts = requestLine.split(' ')
+  if (parts.length !== 3) return { status: 400, message: 'Bad Request' }
+  const [method, target, version] = parts as [string, string, string]
+  if (!HTTP_TOKEN_PATTERN.test(method) || !HTTP_VERSION_PATTERN.test(version)) return { status: 400, message: 'Bad Request' }
+  if (!target.startsWith('/') || /[\u0000-\u001F\u007F\s#]/u.test(target)) return { status: 400, message: 'Bad Request' }
+  const querySeparator = target.indexOf('?')
+  const path = querySeparator < 0 ? target : target.slice(0, querySeparator)
+  const query = querySeparator < 0 ? undefined : target.slice(querySeparator + 1)
+  if (!isCanonicalHttpPath(path, { allowTrailingSlash: true })) return { status: 400, message: 'Bad Request' }
+
+  const headers: Record<string, string> = {}
+  let contentLengthRaw: string | undefined
+  const transferEncodings: string[] = []
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line === undefined || line === '') continue
+    const separator = line.indexOf(':')
+    if (separator <= 0) return { status: 400, message: 'Bad Request' }
+    const rawName = line.slice(0, separator)
+    if (!HTTP_TOKEN_PATTERN.test(rawName)) return { status: 400, message: 'Bad Request' }
+    const name = rawName.toLowerCase()
+    const value = line.slice(separator + 1).trim()
+    if (/[\u0000\r\n]/u.test(value)) return { status: 400, message: 'Bad Request' }
+    if (name === 'content-length') {
+      if (contentLengthRaw !== undefined) return { status: 400, message: 'Bad Request' }
+      contentLengthRaw = value
+      headers[name] = value
+      continue
+    }
+    if (name === 'transfer-encoding') {
+      transferEncodings.push(value)
+      headers[name] = headers[name] === undefined ? value : `${headers[name]}, ${value}`
+      continue
+    }
+    if (SINGLE_VALUE_HEADERS.has(name) && headers[name] !== undefined) {
+      return { status: 400, message: 'Bad Request' }
+    }
+    if (name === 'cookie') {
+      headers[name] = headers[name] === undefined ? value : `${headers[name]}; ${value}`
+    } else if (headers[name] !== undefined) {
+      headers[name] = `${headers[name]}, ${value}`
+    } else {
+      headers[name] = value
+    }
+  }
+
+  let contentLength = 0
+  if (contentLengthRaw !== undefined) {
+    if (!/^\d+$/u.test(contentLengthRaw)) return { status: 400, message: 'Bad Request' }
+    contentLength = Number(contentLengthRaw)
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0) return { status: 400, message: 'Bad Request' }
+  }
+  const hasTransferEncoding = transferEncodings.length > 0
+  if (hasTransferEncoding && contentLengthRaw !== undefined) return { status: 400, message: 'Bad Request' }
+  let chunked = false
+  if (hasTransferEncoding) {
+    const tokens = transferEncodings
+      .flatMap(entry => entry.split(','))
+      .map(token => token.trim().toLowerCase())
+      .filter(token => token !== '')
+    if (tokens.length !== 1 || tokens[0] !== 'chunked') return { status: 400, message: 'Bad Request' }
+    chunked = true
+  }
+
+  const upgrade = isWebSocketUpgradeParsed(method, path, headers)
+  if (upgrade && (chunked || contentLength > 0)) return { status: 400, message: 'Bad Request' }
+
+  return {
+    method,
+    path,
+    ...(query === undefined ? {} : { query }),
+    headers,
+    contentLength,
+    chunked,
+    upgrade,
+  }
+}
+
+function headerHasToken(value: string | undefined, token: string): boolean {
+  if (value === undefined) return false
+  const target = token.toLowerCase()
+  return value.split(',').some(item => item.trim().toLowerCase() === target)
+}
+
+function isWebSocketUpgradeParsed(method: string, path: string, headers: Record<string, string>): boolean {
+  return method.toUpperCase() === 'GET'
+    && isAllowedWebSocketUpgradePath(path)
+    && headerHasToken(headers.connection, 'upgrade')
+    && headerHasToken(headers.upgrade, 'websocket')
+}
+
+function requiresBufferedAuthBody(method: string, path: string): boolean {
+  if (path === '/mcp') return workspaceMcpLanRoute !== undefined
+  return method.toUpperCase() === 'POST'
+    && (path === '/__codingns/login' || path === PEER_HOST_AUTH_PATHS.login || path === PEER_HOST_AUTH_PATHS.refresh)
+}
+
+type UpgradeObserverMode = 'reading-head' | 'passthrough' | 'fixed-body' | 'chunked-body' | 'until-eof' | 'done'
+
+function rewriteRejectedUpgradeResponseHeaders(head: Uint8Array): Uint8Array {
+  const lines = decodeLatin1(head).split('\r\n')
+  let hasConnection = false
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line === undefined || line === '') continue
+    const separator = line.indexOf(':')
+    if (separator <= 0) continue
+    const name = line.slice(0, separator).trim().toLowerCase()
+    if (name === 'connection') {
+      if (hasConnection) lines.splice(index--, 1)
+      else { hasConnection = true; lines[index] = 'Connection: close' }
+    } else if (name === 'keep-alive') {
+      lines.splice(index--, 1)
+    }
+  }
+  if (!hasConnection) lines.splice(-2, 0, 'Connection: close')
+  return encodeLatin1(lines.join('\r\n'))
+}
+
+function parseResponseFraming(head: Uint8Array): { readonly kind: 'none' } | { readonly kind: 'fixed'; readonly length: number } | { readonly kind: 'chunked' } | { readonly kind: 'eof' } {
+  const text = decodeLatin1(head)
+  const lines = text.split('\r\n')
+  const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})(?:\s|$)/u.exec(lines[0] ?? '')
+  const status = statusMatch?.[1] === undefined ? 0 : Number(statusMatch[1])
+  if ((status >= 100 && status < 200) || status === 204 || status === 304) return { kind: 'none' }
+  let chunked = false
+  let contentLength: number | undefined
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line === undefined || line === '') continue
+    const separator = line.indexOf(':')
+    if (separator <= 0) continue
+    const name = line.slice(0, separator).trim().toLowerCase()
+    const value = line.slice(separator + 1).trim()
+    if (name === 'transfer-encoding' && /\bchunked\b/iu.test(value)) chunked = true
+    else if (name === 'content-length' && /^\d+$/u.test(value)) {
+      const parsed = Number(value)
+      if (Number.isSafeInteger(parsed) && parsed >= 0) contentLength = parsed
+    }
+  }
+  if (chunked) return { kind: 'chunked' }
+  if (contentLength !== undefined) return { kind: 'fixed', length: contentLength }
+  return { kind: 'eof' }
+}
+
+/** 观察上游对允许的 WebSocket 升级请求的响应状态行；仅 101 开启帧透传，非 101 送达完整响应后优雅关闭连接。 */
+class LanAccessDshUpgradeResponseObserver extends Transform {
+  private mode: UpgradeObserverMode = 'reading-head'
+  private rejectedNotified = false
   private pending: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
-  private handled = false
+  private remainingBodyBytes = 0
+  private chunkState: ChunkBodyState = 'size'
+  private chunkRemaining = 0
+  private chunkBuffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
+
   constructor(
-    private readonly client: LanAccessDshStream,
-    private readonly authorize: (request: ParsedLanRequest) => Uint8Array | 'pass' | Promise<Uint8Array | 'pass'>,
-    private readonly onPass: () => void = () => undefined,
+    private readonly onConfirmed: () => void,
+    private readonly onRejected: () => void,
+    private readonly onRejectionDelivered: () => void = () => undefined,
+    private readonly onAbort: () => void = () => undefined,
   ) { super() }
+
   _transform(chunk: Uint8Array, _encoding: string, callback: TransformCallback): void {
-    if (this.handled) { callback(null, chunk); return }
-    this.pending = concatBytes(this.pending, chunk)
-    const end = findHeaderEnd(this.pending)
-    if (end < 0) { if (this.pending.length > 64 * 1024) this.finish(loginResponse(431, '请求头过大')); callback(); return }
-    const head = this.pending.subarray(0, end + 4)
-    const headers = parseHeaders(head)
-    const bodyLength = contentLengthOf(head)
-    if (this.pending.length < end + 4 + bodyLength) { callback(); return }
-    const requestLine = decodeLatin1(head).split('\r\n', 1)[0] ?? ''
-    const parts = requestLine.split(' ')
-    const target = parts[1] ?? '/'
-    const querySeparator = target.indexOf('?')
-    const path = querySeparator < 0 ? target : target.slice(0, querySeparator)
-    if (path === '/mcp' && headers['transfer-encoding'] !== undefined) {
-      this.finish(loginResponse(411, 'Content-Length required'))
+    if (this.mode === 'passthrough' || this.mode === 'until-eof') {
+      callback(null, chunk)
+      return
+    }
+    if (this.mode === 'done') {
       callback()
       return
     }
-    const request: ParsedLanRequest = {
-      method: parts[0] ?? 'GET',
-      path,
-      ...(querySeparator < 0 ? {} : { query: target.slice(querySeparator + 1) }),
-      headers,
-      body: this.pending.subarray(end + 4, end + 4 + bodyLength),
+    if (this.mode === 'fixed-body') {
+      const take = Math.min(chunk.length, this.remainingBodyBytes)
+      if (take > 0) this.push(chunk.subarray(0, take))
+      this.remainingBodyBytes -= take
+      if (this.remainingBodyBytes === 0) this.completeRejection()
+      callback()
+      return
     }
-    const handleDecision = (decision: Uint8Array | 'pass'): void => {
-      if (decision === 'pass') {
-        this.handled = true
-        this.onPass()
+    if (this.mode === 'chunked-body') {
+      this.consumeChunkedBytes(chunk)
+      callback()
+      return
+    }
+
+    this.pending = concatBytes(this.pending, chunk)
+    while (this.mode === 'reading-head') {
+      const lineEnd = findCrlf(this.pending)
+      if (lineEnd < 0) {
+        if (this.pending.length > 1024) {
+          this.notifyRejected()
+          this.mode = 'done'
+          this.pending = new Uint8Array(0)
+          this.onAbort()
+        }
+        callback()
+        return
+      }
+      const statusLine = decodeLatin1(this.pending.subarray(0, lineEnd))
+      if (/^HTTP\/1\.1 101(?:\s|$)/iu.test(statusLine)) {
+        this.mode = 'passthrough'
+        const buffered = this.pending
+        this.pending = new Uint8Array(0)
+        this.onConfirmed()
+        this.push(buffered)
+        callback()
+        return
+      }
+      if (/^HTTP\/1\.[01]\s+1\d\d(?:\s|$)/iu.test(statusLine)) {
+        const headEnd = findHeaderEnd(this.pending)
+        if (headEnd < 0) {
+          if (this.pending.length > 64 * 1024) {
+            this.notifyRejected()
+            this.mode = 'done'
+            this.pending = new Uint8Array(0)
+            this.onAbort()
+          }
+          callback()
+          return
+        }
+        // 非 101 的 1xx 临时响应（如 103 Early Hints）直接透传并继续等待最终响应。
+        this.push(this.pending.subarray(0, headEnd + 4))
+        this.pending = this.pending.subarray(headEnd + 4)
+        continue
+      }
+      this.notifyRejected()
+      const headEnd = findHeaderEnd(this.pending)
+      if (headEnd < 0) {
+        if (this.pending.length > 64 * 1024) {
+          this.mode = 'done'
+          this.pending = new Uint8Array(0)
+          this.onAbort()
+        }
+        callback()
+        return
+      }
+      const head = this.pending.subarray(0, headEnd + 4)
+      const trailing = this.pending.subarray(headEnd + 4)
+      this.pending = new Uint8Array(0)
+      const framing = parseResponseFraming(head)
+      this.push(rewriteRejectedUpgradeResponseHeaders(head))
+      if (framing.kind === 'none') {
+        this.completeRejection()
+        callback()
+        return
+      }
+      if (framing.kind === 'fixed') {
+        const take = Math.min(trailing.length, framing.length)
+        if (take > 0) this.push(trailing.subarray(0, take))
+        this.remainingBodyBytes = framing.length - take
+        if (this.remainingBodyBytes === 0) this.completeRejection()
+        else this.mode = 'fixed-body'
+        callback()
+        return
+      }
+      if (framing.kind === 'chunked') {
+        this.mode = 'chunked-body'
+        this.chunkState = 'size'
+        this.chunkRemaining = 0
+        this.chunkBuffer = new Uint8Array(0)
+        if (trailing.length > 0) this.consumeChunkedBytes(trailing)
+        callback()
+        return
+      }
+      this.mode = 'until-eof'
+      if (trailing.length > 0) this.push(trailing)
+      callback()
+      return
+    }
+    callback()
+  }
+
+  _flush(callback: TransformCallback): void {
+    if (this.mode === 'reading-head') {
+      this.notifyRejected()
+      if (this.pending.length > 0) {
         this.push(this.pending)
         this.pending = new Uint8Array(0)
-      } else this.finish(decision)
+      }
+      this.mode = 'done'
+      this.onRejectionDelivered()
+    } else if (this.mode === 'until-eof' || this.mode === 'fixed-body' || this.mode === 'chunked-body') {
+      this.mode = 'done'
+      this.onRejectionDelivered()
+    }
+    callback()
+  }
+
+  private notifyRejected(): void {
+    if (this.rejectedNotified) return
+    this.rejectedNotified = true
+    this.onRejected()
+  }
+
+  private completeRejection(): void {
+    if (this.mode === 'done') return
+    this.mode = 'done'
+    this.chunkBuffer = new Uint8Array(0)
+    this.push(null)
+    this.onRejectionDelivered()
+  }
+
+  private consumeChunkedBytes(chunk: Uint8Array): void {
+    this.chunkBuffer = concatBytes(this.chunkBuffer, chunk)
+    while (this.mode === 'chunked-body') {
+      if (this.chunkState === 'size') {
+        const crlf = findCrlf(this.chunkBuffer)
+        if (crlf < 0) {
+          if (this.chunkBuffer.length > 4096) { this.mode = 'done'; this.onAbort() }
+          return
+        }
+        const line = decodeLatin1(this.chunkBuffer.subarray(0, crlf))
+        const sizeText = (line.split(';', 1)[0] ?? '').trim()
+        if (!/^[0-9A-Fa-f]+$/u.test(sizeText)) { this.mode = 'done'; this.onAbort(); return }
+        const size = Number.parseInt(sizeText, 16)
+        if (!Number.isSafeInteger(size) || size < 0) { this.mode = 'done'; this.onAbort(); return }
+        this.push(this.chunkBuffer.subarray(0, crlf + 2))
+        this.chunkBuffer = this.chunkBuffer.subarray(crlf + 2)
+        if (size === 0) this.chunkState = 'trailers'
+        else { this.chunkRemaining = size; this.chunkState = 'data' }
+        continue
+      }
+      if (this.chunkState === 'data') {
+        if (this.chunkBuffer.length === 0) return
+        const take = Math.min(this.chunkBuffer.length, this.chunkRemaining)
+        this.push(this.chunkBuffer.subarray(0, take))
+        this.chunkBuffer = this.chunkBuffer.subarray(take)
+        this.chunkRemaining -= take
+        if (this.chunkRemaining === 0) this.chunkState = 'data-crlf'
+        continue
+      }
+      if (this.chunkState === 'data-crlf') {
+        if (this.chunkBuffer.length < 2) return
+        if (this.chunkBuffer[0] !== 13 || this.chunkBuffer[1] !== 10) { this.mode = 'done'; this.onAbort(); return }
+        this.push(this.chunkBuffer.subarray(0, 2))
+        this.chunkBuffer = this.chunkBuffer.subarray(2)
+        this.chunkState = 'size'
+        continue
+      }
+      const crlf = findCrlf(this.chunkBuffer)
+      if (crlf < 0) {
+        if (this.chunkBuffer.length > 16 * 1024) { this.mode = 'done'; this.onAbort() }
+        return
+      }
+      this.push(this.chunkBuffer.subarray(0, crlf + 2))
+      this.chunkBuffer = this.chunkBuffer.subarray(crlf + 2)
+      if (crlf === 0) {
+        this.completeRejection()
+        return
+      }
+    }
+  }
+}
+
+type AuthTransformMode =
+  | 'reading-head'
+  | 'waiting-auth-body'
+  | 'fixed-body'
+  | 'chunked-body'
+  | 'upgrade-pending'
+  | 'websocket'
+  | 'single-request-done'
+  | 'closed'
+
+type ChunkBodyState = 'size' | 'data' | 'data-crlf' | 'trailers'
+
+/** 在 TCP 转发前完成登录校验；普通 HTTP 连接严格限制单请求并丢弃未鉴权的管道尾随请求。 */
+class LanAccessDshAuthTransform extends Transform {
+  private pending: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
+  private mode: AuthTransformMode = 'reading-head'
+  private parsedHead: ParsedHttpHead | null = null
+  private headEnd = -1
+  private remainingBodyBytes = 0
+  private chunkState: ChunkBodyState = 'size'
+  private chunkRemaining = 0
+  private chunkBuffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
+  private upgradePendingBuffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
+
+  constructor(
+    private readonly client: LanAccessDshStream,
+    private readonly authorize: (request: ParsedLanRequest) => Uint8Array | 'pass' | Promise<Uint8Array | 'pass'>,
+    private readonly onPass: (upgraded: boolean) => void = () => undefined,
+    private readonly onAbort: () => void = () => undefined,
+  ) { super() }
+
+  confirmUpgrade(): void {
+    if (this.mode !== 'upgrade-pending') return
+    this.mode = 'websocket'
+    if (this.upgradePendingBuffer.length > 0) {
+      const buffered = this.upgradePendingBuffer
+      this.upgradePendingBuffer = new Uint8Array(0)
+      this.push(buffered)
+    }
+  }
+
+  rejectUpgrade(): void {
+    if (this.mode !== 'upgrade-pending') return
+    this.mode = 'single-request-done'
+    this.upgradePendingBuffer = new Uint8Array(0)
+  }
+
+  _transform(chunk: Uint8Array, _encoding: string, callback: TransformCallback): void {
+    if (this.mode === 'websocket') { callback(null, chunk); return }
+    if (this.mode === 'single-request-done' || this.mode === 'closed') { callback(); return }
+    if (this.mode === 'upgrade-pending') {
+      if (this.upgradePendingBuffer.length + chunk.length > MAX_UPGRADE_PENDING_BUFFER_BYTES) {
+        this.abortInvalidStream()
+        callback()
+        return
+      }
+      this.upgradePendingBuffer = concatBytes(this.upgradePendingBuffer, chunk)
+      callback()
+      return
+    }
+    if (this.mode === 'fixed-body') {
+      const take = Math.min(chunk.length, this.remainingBodyBytes)
+      if (take > 0) this.push(chunk.subarray(0, take))
+      this.remainingBodyBytes -= take
+      if (this.remainingBodyBytes === 0) this.mode = 'single-request-done'
+      callback()
+      return
+    }
+    if (this.mode === 'chunked-body') {
+      this.consumeChunkedBytes(chunk)
+      callback()
+      return
+    }
+
+    this.pending = concatBytes(this.pending, chunk)
+    if (this.mode === 'reading-head') {
+      const end = findHeaderEnd(this.pending)
+      if (end < 0) {
+        if (this.pending.length > 64 * 1024) this.finish(loginResponse(431, '请求头过大'))
+        callback()
+        return
+      }
+      const head = this.pending.subarray(0, end + 4)
+      const parsed = parseHttpRequestHead(head)
+      if ('status' in parsed) {
+        this.finish(loginResponse(parsed.status, parsed.message))
+        callback()
+        return
+      }
+      if (parsed.path === '/mcp' && parsed.chunked) {
+        this.finish(loginResponse(411, 'Content-Length required'))
+        callback()
+        return
+      }
+      if (requiresBufferedAuthBody(parsed.method, parsed.path)) {
+        if (parsed.chunked) {
+          this.finish(loginResponse(411, 'Content-Length required'))
+          callback()
+          return
+        }
+        if (parsed.path !== '/mcp' && parsed.contentLength > MAX_AUTH_FORM_BODY_BYTES) {
+          this.finish(loginResponse(400, 'Request body too large'))
+          callback()
+          return
+        }
+        const expectHeader = parsed.headers.expect
+        if (expectHeader !== undefined) {
+          if (expectHeader.trim().toLowerCase() !== '100-continue') {
+            this.finish(loginResponse(417, 'Expectation Failed'))
+            callback()
+            return
+          }
+          if (this.pending.length < end + 4 + parsed.contentLength) {
+            const writable = this.client as unknown as { write?: (chunk: Uint8Array) => void }
+            writable.write?.(encodeLatin1('HTTP/1.1 100 Continue\r\n\r\n'))
+          }
+        }
+        this.parsedHead = parsed
+        this.headEnd = end
+        this.mode = 'waiting-auth-body'
+      } else {
+        this.parsedHead = parsed
+        this.headEnd = end
+        this.evaluateAuthorizedRequest(parsed, end, new Uint8Array(0), false, callback)
+        return
+      }
+    }
+
+    if (this.mode === 'waiting-auth-body' && this.parsedHead !== null) {
+      const expectedLength = this.headEnd + 4 + this.parsedHead.contentLength
+      if (this.pending.length < expectedLength) { callback(); return }
+      const body = this.pending.subarray(this.headEnd + 4, expectedLength)
+      this.evaluateAuthorizedRequest(this.parsedHead, this.headEnd, body, true, callback)
+      return
+    }
+    callback()
+  }
+
+  _flush(callback: TransformCallback): void {
+    // 客户端在请求头/正文未发完或升级握手未完成前提前半关闭/断连，通知外层清理上游连接。
+    if (
+      (this.mode === 'fixed-body' && this.remainingBodyBytes > 0)
+      || this.mode === 'chunked-body'
+      || this.mode === 'upgrade-pending'
+      || ((this.mode === 'reading-head' || this.mode === 'waiting-auth-body') && this.pending.length > 0)
+    ) {
+      this.abortInvalidStream()
+    }
+    callback()
+  }
+
+  private evaluateAuthorizedRequest(
+    parsed: ParsedHttpHead,
+    end: number,
+    body: Uint8Array,
+    bodyBuffered: boolean,
+    callback: TransformCallback,
+  ): void {
+    const request: ParsedLanRequest = {
+      method: parsed.method,
+      path: parsed.path,
+      ...(parsed.query === undefined ? {} : { query: parsed.query }),
+      headers: parsed.headers,
+      body,
+    }
+    const handleDecision = (decision: Uint8Array | 'pass'): void => {
+      if (decision !== 'pass') {
+        this.finish(decision)
+        callback()
+        return
+      }
+      const head = this.pending.subarray(0, end + 4)
+      const trailing = this.pending.subarray(end + 4)
+      this.pending = new Uint8Array(0)
+      if (parsed.upgrade) {
+        if (trailing.length > 0) {
+          this.finish(loginResponse(400, 'Bad Request'))
+          callback()
+          return
+        }
+        this.mode = 'upgrade-pending'
+        this.onPass(true)
+        this.push(head)
+        callback()
+        return
+      }
+      if (bodyBuffered) {
+        const singleRequest = concatBytes(head, body)
+        this.mode = 'single-request-done'
+        this.onPass(false)
+        this.push(singleRequest)
+        callback()
+        return
+      }
+      if (parsed.chunked) {
+        this.mode = 'chunked-body'
+        this.chunkState = 'size'
+        this.chunkRemaining = 0
+        this.chunkBuffer = new Uint8Array(0)
+        this.onPass(false)
+        this.push(head)
+        if (trailing.length > 0) this.consumeChunkedBytes(trailing)
+        callback()
+        return
+      }
+      const take = Math.min(trailing.length, parsed.contentLength)
+      const initial = take > 0 ? concatBytes(head, trailing.subarray(0, take)) : head
+      this.remainingBodyBytes = parsed.contentLength - take
+      this.mode = this.remainingBodyBytes === 0 ? 'single-request-done' : 'fixed-body'
+      this.onPass(false)
+      this.push(initial)
       callback()
     }
     const decision = this.authorize(request)
@@ -795,23 +1443,81 @@ class LanAccessDshAuthTransform extends Transform {
     })
     else handleDecision(decision)
   }
-  _flush(callback: TransformCallback): void { callback() }
+
+  private consumeChunkedBytes(chunk: Uint8Array): void {
+    this.chunkBuffer = concatBytes(this.chunkBuffer, chunk)
+    while (this.mode === 'chunked-body') {
+      if (this.chunkState === 'size') {
+        const crlf = findCrlf(this.chunkBuffer)
+        if (crlf < 0) {
+          if (this.chunkBuffer.length > 4096) this.abortInvalidStream()
+          return
+        }
+        const line = decodeLatin1(this.chunkBuffer.subarray(0, crlf))
+        const sizeText = (line.split(';', 1)[0] ?? '').trim()
+        if (!/^[0-9A-Fa-f]+$/u.test(sizeText)) { this.abortInvalidStream(); return }
+        const size = Number.parseInt(sizeText, 16)
+        if (!Number.isSafeInteger(size) || size < 0) { this.abortInvalidStream(); return }
+        this.push(this.chunkBuffer.subarray(0, crlf + 2))
+        this.chunkBuffer = this.chunkBuffer.subarray(crlf + 2)
+        if (size === 0) {
+          this.chunkState = 'trailers'
+        } else {
+          this.chunkRemaining = size
+          this.chunkState = 'data'
+        }
+        continue
+      }
+      if (this.chunkState === 'data') {
+        if (this.chunkBuffer.length === 0) return
+        const take = Math.min(this.chunkBuffer.length, this.chunkRemaining)
+        this.push(this.chunkBuffer.subarray(0, take))
+        this.chunkBuffer = this.chunkBuffer.subarray(take)
+        this.chunkRemaining -= take
+        if (this.chunkRemaining === 0) this.chunkState = 'data-crlf'
+        continue
+      }
+      if (this.chunkState === 'data-crlf') {
+        if (this.chunkBuffer.length < 2) return
+        if (this.chunkBuffer[0] !== 13 || this.chunkBuffer[1] !== 10) { this.abortInvalidStream(); return }
+        this.push(this.chunkBuffer.subarray(0, 2))
+        this.chunkBuffer = this.chunkBuffer.subarray(2)
+        this.chunkState = 'size'
+        continue
+      }
+      const crlf = findCrlf(this.chunkBuffer)
+      if (crlf < 0) {
+        if (this.chunkBuffer.length > 16 * 1024) this.abortInvalidStream()
+        return
+      }
+      this.push(this.chunkBuffer.subarray(0, crlf + 2))
+      this.chunkBuffer = this.chunkBuffer.subarray(crlf + 2)
+      if (crlf === 0) {
+        this.chunkBuffer = new Uint8Array(0)
+        this.mode = 'single-request-done'
+        return
+      }
+    }
+  }
+
+  private abortInvalidStream(): void {
+    if (this.mode === 'closed') return
+    this.mode = 'closed'
+    this.chunkBuffer = new Uint8Array(0)
+    this.upgradePendingBuffer = new Uint8Array(0)
+    this.pending = new Uint8Array(0)
+    this.onAbort()
+    this.client.destroy()
+  }
+
   private finish(response: Uint8Array): void {
-    if (this.handled) return
-    this.handled = true
+    if (this.mode === 'closed') return
+    this.mode = 'closed'
+    this.pending = new Uint8Array(0)
     const writable = this.client as unknown as { end?: (chunk?: Uint8Array) => void }
     // 让 Node Socket 自己 flush 完响应后关闭，不能 end 后立即 destroy，否则登录页可能被截断。
     writable.end?.(response)
   }
-}
-
-function parseHeaders(input: Uint8Array): Record<string, string> {
-  const result: Record<string, string> = {}
-  for (const line of decodeLatin1(input).split('\r\n').slice(1)) {
-    const separator = line.indexOf(':')
-    if (separator > 0) result[line.slice(0, separator).trim().toLowerCase()] = line.slice(separator + 1).trim()
-  }
-  return result
 }
 
 function readCookie(value: string | undefined, name: string): string | undefined {
@@ -940,16 +1646,42 @@ function statusText(status: number): string {
     case 303: return 'See Other'
     case 400: return 'Bad Request'
     case 401: return 'Unauthorized'
+    case 403: return 'Forbidden'
     case 404: return 'Not Found'
     case 405: return 'Method Not Allowed'
+    case 411: return 'Length Required'
+    case 417: return 'Expectation Failed'
     case 429: return 'Too Many Requests'
     case 431: return 'Request Header Fields Too Large'
     case 500: return 'Internal Server Error'
+    case 502: return 'Bad Gateway'
     case 503: return 'Service Unavailable'
     default: return 'Request Error'
   }
 }
 function escapeHtml(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char) }
+
+const MAX_RPC_NORMALIZE_BODY_BYTES = 4 * 1024 * 1024
+
+function shouldBufferForRpcNormalization(method: string, path: string, head: Uint8Array, bodyLength: number): boolean {
+  if (method.toUpperCase() !== 'POST') return false
+  if (!path.startsWith('/api/') || path.startsWith('/api/codingns/')) return false
+  if (bodyLength > MAX_RPC_NORMALIZE_BODY_BYTES) return false
+  // 带 Expect: 100-continue 的请求必须先转发请求头，否则客户端会等待 100 Continue 导致死锁。
+  if (/\r\nexpect:\s*[^\r\n]*\b100-continue\b/iu.test(decodeLatin1(head))) return false
+  return true
+}
+
+function concatByteList(chunks: readonly Uint8Array[], totalLength: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0]!.length === totalLength) return chunks[0]!
+  const result = new Uint8Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    result.set(chunk, offset)
+    offset += chunk.length
+  }
+  return result
+}
 
 /**
  * 将局域网入口发往上游 DSH 的 HTTP 请求头改成上游自身的 authority。
@@ -961,6 +1693,7 @@ function escapeHtml(value: string): string { return value.replace(/[&<>"']/g, (c
 export class LanAccessDshRequestTransform extends Transform {
   private pending: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
   private pendingRequest: PendingLanRequest | null = null
+  private streamingBodyRemaining = 0
   private finished = false
 
   constructor(private readonly targetAuthority: string, private readonly upstreamCookie: string | null = null) {
@@ -972,7 +1705,30 @@ export class LanAccessDshRequestTransform extends Transform {
       callback(null, chunk)
       return
     }
-    this.pending = concatBytes(this.pending, chunk)
+    let slice: Uint8Array<ArrayBufferLike> = chunk
+    if (this.streamingBodyRemaining > 0) {
+      const take = Math.min(slice.length, this.streamingBodyRemaining)
+      if (take > 0) this.push(slice.subarray(0, take))
+      this.streamingBodyRemaining -= take
+      if (take === slice.length) { callback(); return }
+      slice = slice.subarray(take)
+    }
+    if (this.pendingRequest !== null) {
+      const needed = this.pendingRequest.bodyLength - this.pendingRequest.receivedLength
+      const take = Math.min(slice.length, needed)
+      if (take > 0) {
+        this.pendingRequest.chunks.push(slice.subarray(0, take))
+        this.pendingRequest.receivedLength += take
+      }
+      if (this.pendingRequest.receivedLength < this.pendingRequest.bodyLength) {
+        callback()
+        return
+      }
+      this.flushBufferedRpcRequest()
+      if (take === slice.length) { callback(); return }
+      slice = slice.subarray(take)
+    }
+    this.pending = concatBytes(this.pending, slice)
     this.drainPending()
     callback()
   }
@@ -980,44 +1736,46 @@ export class LanAccessDshRequestTransform extends Transform {
   _flush(callback: TransformCallback): void {
     if (this.pendingRequest !== null) {
       // 请求正文不完整时无法判断是否为 JSON，保留原正文并只改写请求头。
-      this.push(rewriteLanAccessDshRequestHeaders(this.pendingRequest.head, this.targetAuthority, this.upstreamCookie ?? undefined))
-      if (this.pending.length > 0) this.push(this.pending)
+      const pendingRequest = this.pendingRequest
+      this.pendingRequest = null
+      this.push(rewriteLanAccessDshRequestHeaders(pendingRequest.head, this.targetAuthority, this.upstreamCookie ?? undefined))
+      if (pendingRequest.receivedLength > 0) {
+        this.push(concatByteList(pendingRequest.chunks, pendingRequest.receivedLength))
+      }
       callback()
       return
     }
-    if (this.pending.length > 0) callback(null, this.pending)
-    else callback()
+    callback()
+  }
+
+  private flushBufferedRpcRequest(): void {
+    const pendingRequest = this.pendingRequest
+    if (pendingRequest === null) return
+    this.pendingRequest = null
+    const body = concatByteList(pendingRequest.chunks, pendingRequest.receivedLength)
+    const normalizedBody = normalizeLanAccessDshRpcBody(pendingRequest.path, pendingRequest.method, body)
+    const head = rewriteLanAccessDshRequestHeaders(pendingRequest.head, this.targetAuthority, this.upstreamCookie ?? undefined)
+    this.push(concatBytes(rewriteContentLength(head, normalizedBody.length), normalizedBody))
   }
 
   private drainPending(): void {
     while (!this.finished) {
-      if (this.pendingRequest !== null) {
-        if (this.pending.length < this.pendingRequest.bodyLength) return
-        const body = this.pending.subarray(0, this.pendingRequest.bodyLength)
-        this.pending = this.pending.subarray(this.pendingRequest.bodyLength)
-        const normalizedBody = normalizeLanAccessDshRpcBody(this.pendingRequest.path, this.pendingRequest.method, body)
-        const head = rewriteLanAccessDshRequestHeaders(this.pendingRequest.head, this.targetAuthority, this.upstreamCookie ?? undefined)
-        this.push(concatBytes(rewriteContentLength(head, normalizedBody.length), normalizedBody))
-        this.pendingRequest = null
-        continue
-      }
-
       const end = findHeaderEnd(this.pending)
       if (end < 0) {
-        // 请求头不应超过这个上限；超过时直接透传，避免代理因异常请求无限缓存。
+        // 请求头超过上限时立即终止，绝不把未改写/未打标的原始字节透传给上游。
         if (this.pending.length > 64 * 1024) {
           this.finished = true
-          this.push(this.pending)
           this.pending = new Uint8Array(0)
+          this.destroy(new Error('Request header too large'))
         }
         return
       }
 
       const head = this.pending.subarray(0, end + 4)
       this.pending = this.pending.subarray(end + 4)
-      const upgrade = isUpgradeRequest(head)
+      const upgrade = isWebSocketUpgradeRequest(head)
       if (upgrade) {
-        // WebSocket 头部之后全部是帧数据，不能再次进入 HTTP 头缓存。
+        // 仅允许的 WebSocket 升级路由在头部之后切换到帧透传。
         this.push(rewriteLanAccessDshRequestHeaders(head, this.targetAuthority, this.upstreamCookie ?? undefined))
         this.finished = true
         if (this.pending.length > 0) {
@@ -1027,7 +1785,7 @@ export class LanAccessDshRequestTransform extends Transform {
         return
       }
       // DSH 的普通请求均为无体 GET 或带 Content-Length 的 JSON POST。
-      // 分块上传无法安全识别下一条请求，遇到它时透传本连接剩余字节。
+      // 分块上传由 LanAccessDshAuthTransform 在块尾截断，这里改写请求头后透传单请求正文。
       if (/\r\ntransfer-encoding:\s*[^\r\n]*\bchunked\b/iu.test(decodeLatin1(head))) {
         this.push(rewriteLanAccessDshRequestHeaders(head, this.targetAuthority, this.upstreamCookie ?? undefined))
         this.finished = true
@@ -1044,12 +1802,33 @@ export class LanAccessDshRequestTransform extends Transform {
       }
       const requestLine = decodeLatin1(head).split('\r\n', 1)[0] ?? ''
       const parts = requestLine.split(' ')
+      const method = parts[0] ?? 'GET'
+      const path = (parts[1] ?? '/').split('?', 1)[0] ?? '/'
+      if (!shouldBufferForRpcNormalization(method, path, head, bodyLength)) {
+        // 无需兼容改写正文的请求立即改写并推送请求头，按定长流式透传正文，避免二次缓冲与 100-continue 阻塞。
+        this.push(rewriteLanAccessDshRequestHeaders(head, this.targetAuthority, this.upstreamCookie ?? undefined))
+        const take = Math.min(this.pending.length, bodyLength)
+        if (take > 0) {
+          this.push(this.pending.subarray(0, take))
+          this.pending = this.pending.subarray(take)
+        }
+        this.streamingBodyRemaining = bodyLength - take
+        if (this.streamingBodyRemaining > 0) return
+        continue
+      }
+      const take = Math.min(this.pending.length, bodyLength)
+      const initialChunk = take > 0 ? this.pending.subarray(0, take) : null
+      this.pending = this.pending.subarray(take)
       this.pendingRequest = {
         head,
-        method: parts[0] ?? 'GET',
-        path: (parts[1] ?? '/').split('?', 1)[0] ?? '/',
+        method,
+        path,
         bodyLength,
+        chunks: initialChunk === null ? [] : [initialChunk],
+        receivedLength: take,
       }
+      if (take < bodyLength) return
+      this.flushBufferedRpcRequest()
     }
   }
 }
@@ -1059,6 +1838,8 @@ interface PendingLanRequest {
   method: string
   path: string
   bodyLength: number
+  chunks: Uint8Array[]
+  receivedLength: number
 }
 
 /** 兼容旧版 DSH Web Client 直接把 RPC 参数放入 payload 的请求格式。 */
@@ -1080,11 +1861,17 @@ function isOfficialConnectionRpcMessage(value: unknown): value is { type: 'clien
   return parts.length === 2 && parts.every((part) => part !== '') && parts[0] !== 'codingns'
 }
 
-/** 改写请求中的 Host、Origin，并关闭普通 HTTP 上游连接。 */
-export function rewriteLanAccessDshRequestHeaders(input: Uint8Array, targetAuthority: string, upstreamCookie?: string): Uint8Array {
+/** 改写请求中的 Host、Origin，打上不可伪造的中继标记，并关闭普通 HTTP 上游连接。 */
+export function rewriteLanAccessDshRequestHeaders(
+  input: Uint8Array,
+  targetAuthority: string,
+  upstreamCookie?: string,
+  relayed = true,
+): Uint8Array {
   const text = decodeLatin1(input)
   const lines = text.split('\r\n')
-  const upgrade = isUpgradeRequest(input)
+  const upgrade = isWebSocketUpgradeRequest(input)
+  let hasHost = false
   let hasConnection = false
   let hasCookie = false
   let hasOrigin = false
@@ -1093,13 +1880,28 @@ export function rewriteLanAccessDshRequestHeaders(input: Uint8Array, targetAutho
     if (line === undefined || line === '') continue
     const separator = line.indexOf(':')
     if (separator <= 0) continue
-    const name = line.slice(0, separator).toLowerCase()
-    if (name === 'host') lines[index] = `Host: ${targetAuthority}`
-    else if (name === 'origin') { hasOrigin = true; lines[index] = `Origin: http://${targetAuthority}` }
-    else if (name === 'connection') {
-      hasConnection = true
-      if (!upgrade) lines[index] = 'Connection: close'
-    } else if (name === 'cookie') hasCookie = true
+    const name = line.slice(0, separator).trim().toLowerCase()
+    if (name === 'x-codingns-relayed') {
+      lines.splice(index--, 1)
+      continue
+    }
+    if (name === 'host') {
+      if (hasHost) lines.splice(index--, 1)
+      else { hasHost = true; lines[index] = `Host: ${targetAuthority}` }
+    } else if (name === 'origin') {
+      if (hasOrigin) lines.splice(index--, 1)
+      else { hasOrigin = true; lines[index] = `Origin: http://${targetAuthority}` }
+    } else if (name === 'connection') {
+      if (hasConnection) lines.splice(index--, 1)
+      else {
+        hasConnection = true
+        lines[index] = upgrade ? 'Connection: Upgrade' : 'Connection: close'
+      }
+    } else if (!upgrade && (name === 'upgrade' || name === 'keep-alive')) {
+      lines.splice(index--, 1)
+    } else if (name === 'cookie') {
+      hasCookie = true
+    }
   }
   if (upstreamCookie !== undefined) {
     if (hasCookie) {
@@ -1117,13 +1919,15 @@ export function rewriteLanAccessDshRequestHeaders(input: Uint8Array, targetAutho
   // Node fetch 不会为服务端转发自动附加 Origin，而 DSH 的 API 信任栅栏
   // 需要 Host/Origin 成对指向同一 loopback authority。浏览器已有 Origin
   // 时上面的分支会改写它；缺失时在上游请求头中补齐。
+  if (!hasHost) lines.splice(-2, 0, `Host: ${targetAuthority}`)
   if (!hasOrigin) lines.splice(-2, 0, `Origin: http://${targetAuthority}`)
   if (!upgrade && !hasConnection) lines.splice(-2, 0, 'Connection: close')
+  if (relayed) lines.splice(-2, 0, 'X-Codingns-Relayed: 1')
   return encodeLatin1(lines.join('\r\n'))
 }
 
 function contentLengthOf(input: Uint8Array): number {
-  const match = /\r\ncontent-length:\s*(\d+)/iu.exec(decodeLatin1(input))
+  const match = /\r\ncontent-length:\s*(\d+)\s*\r\n/iu.exec(decodeLatin1(input))
   return match?.[1] === undefined ? 0 : Number(match[1])
 }
 
@@ -1135,10 +1939,16 @@ function rewriteContentLength(input: Uint8Array, length: number): Uint8Array {
   return encodeLatin1(lines.join('\r\n'))
 }
 
-function isUpgradeRequest(input: Uint8Array): boolean {
-  const text = decodeLatin1(input)
-  return /\r\nconnection:\s*[^\r\n]*\bupgrade\b/iu.test(text)
-    && /\r\nupgrade:\s*websocket\b/iu.test(text)
+function isWebSocketUpgradeRequest(input: Uint8Array): boolean {
+  const parsed = parseHttpRequestHead(input)
+  return !('status' in parsed) && parsed.upgrade
+}
+
+function findCrlf(input: Uint8Array): number {
+  for (let index = 0; index <= input.length - 2; index += 1) {
+    if (input[index] === 13 && input[index + 1] === 10) return index
+  }
+  return -1
 }
 
 function concatBytes(first: Uint8Array<ArrayBufferLike>, second: Uint8Array<ArrayBufferLike>): Uint8Array<ArrayBufferLike> {

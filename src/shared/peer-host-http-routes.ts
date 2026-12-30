@@ -35,8 +35,48 @@ export const PEER_HOST_HTTP_PROXY_RULES = [
   { prefix: '/api/right-tools', methods: ['GET', 'POST'] },
 ] as const
 
-/** 按完整路径段匹配，不能让 debug-admin 等相似前缀借用调试授权。 */
+const FORBIDDEN_PERCENT_BYTES = new Set([0x23, 0x2e, 0x2f, 0x3f, 0x5c, 0x7f])
+
+/**
+ * 严格校验 HTTP 路径已处于规范形态，拒绝路径穿越、重复斜杠、反斜杠、
+ * 控制字符与关键字符的百分号编码变体（`%2e`/`%2f`/`%5c` 等）。
+ */
+export function isCanonicalHttpPath(
+  path: string,
+  options: { readonly allowTrailingSlash?: boolean } = {},
+): boolean {
+  if (typeof path !== 'string' || !path.startsWith('/')) return false
+  if (/[\u0000-\u001F\u007F\s]/u.test(path)) return false
+  if (path.includes('\\') || path.includes('?') || path.includes('#') || path.includes('//')) return false
+  if (path !== '/' && path.endsWith('/') && options.allowTrailingSlash !== true) return false
+  for (let index = 0; index < path.length; index += 1) {
+    if (path[index] !== '%') continue
+    const hex = path.slice(index + 1, index + 3)
+    if (!/^[0-9A-Fa-f]{2}$/u.test(hex)) return false
+    const code = Number.parseInt(hex, 16)
+    if (code <= 0x1f || FORBIDDEN_PERCENT_BYTES.has(code)) return false
+    index += 2
+  }
+  if (path === '/') return true
+  const body = path.endsWith('/') ? path.slice(1, -1) : path.slice(1)
+  for (const segment of body.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(segment)
+    } catch {
+      return false
+    }
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || /[\u0000-\u001F\u007F]/u.test(decoded)) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 按完整路径段匹配，不能让 debug-admin 等相似前缀或路径穿越借用授权。 */
 export function isPeerHostHttpRoute(method: string, path: string): boolean {
+  if (!isCanonicalHttpPath(path)) return false
   // Installation changes are local settings operations, not delegated workspace RPCs.
   if (path === '/api/codingns/cli/management' || path.startsWith('/api/codingns/cli/management/')) return false
   const route = PEER_HOST_HTTP_PROXY_RULES.find(candidate => ('exact' in candidate && candidate.exact === true)
