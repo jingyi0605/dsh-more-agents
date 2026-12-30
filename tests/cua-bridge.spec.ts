@@ -159,6 +159,7 @@ test('external computer use capability requires DSH >=0.3.0-rc.3 and runtime ser
   assert.equal(resolve('0.3.0-rc.5', context).capability?.status, 'ready')
   assert.equal(resolve('0.4.0-alpha.3', context).capability?.status, 'ready')
   assert.equal(resolve('0.4.0-rc.1', context).capability?.status, 'ready')
+  assert.equal(resolve('0.4.0-rc.2', context).capability?.status, 'ready')
 })
 
 test('external computer use resolves progressive-disclosure API reference from runtime computer-use skill on DSH >=0.4.0-alpha.2', async () => {
