@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import { createSessionTitleOptimizationAdapter } from '../src/dsh-capabilities/host/session-title-adapter.js'
 import { createSessionTitleOptimizationFeature } from '../src/host/features/session-title-optimization.js'
@@ -10,7 +10,20 @@ import { createDshVirtualProviderRegistration } from '../src/host/cli-adapters/d
 import { WorkspaceSessionEnhancementPanel } from '../src/client/features/workspace-session-enhancement-panel.js'
 import { CodingNsSettingsSchema } from '../src/host/settings.js'
 import { DEFAULT_CODINGNS_SETTINGS } from '../src/shared/contracts/config.js'
-import { fallbackOptimizedSessionTitle, isCompleteSessionTitle, SESSION_TITLE_SYSTEM_PROMPT } from '../src/shared/session-title.js'
+import {
+  condenseOversizedSessionTitleInput,
+  condenseOversizedSessionTitleMessages,
+  DSH_SESSION_TITLE_MAX_INPUT_BYTES,
+  fallbackOptimizedSessionTitle,
+  formatSessionTitlePromptFrame,
+  isCompleteSessionTitle,
+  isOversizedSessionTitleInput,
+  normalizeGeneratedSessionTitle,
+  SESSION_TITLE_CONDENSED_FRAME_MAX_BYTES,
+  SESSION_TITLE_EXCERPT_HINT,
+  SESSION_TITLE_SYSTEM_PROMPT,
+} from '../src/shared/session-title.js'
+import { buildDelegationInstruction } from '../src/shared/delegation-instruction.js'
 import { FeatureResourceScopeImpl } from '../src/features/index.js'
 import { createDshCapabilityRegistry } from '../src/dsh-capabilities/routes.js'
 import { resolveCodingNsTranslator } from '../src/client/locale.js'
@@ -259,7 +272,11 @@ test('标题长度同时考虑中文、英文词数、中英混排、版本和 U
   assert.equal(isCompleteSessionTitle('中文'.repeat(13)), false)
   assert.equal(isCompleteSessionTitle('😀'.repeat(21)), false)
   assert.equal(isCompleteSessionTitle('a '.repeat(11).trim()), false)
-  for (const title of ['只输出标题\n另外补充解释', '标题显示异常，', '半截标题…']) assert.equal(isCompleteSessionTitle(title), false)
+  for (const title of ['只输出标题\n另外补充解释', '标题显示异常，', '半截标题…', '\u200B', '\u200B\uFEFF', '\u001b[31m\u001b[0m']) {
+    assert.equal(isCompleteSessionTitle(title), false, JSON.stringify(title))
+  }
+  assert.equal(normalizeGeneratedSessionTitle('\u200B\uFEFF'), '')
+  assert.equal(normalizeGeneratedSessionTitle('\u001b[31m修复标题\u001b[0m'), '修复标题')
 })
 
 test('模型失败的兜底优先保留完整短语，长文字显式省略并保持字节预算', () => {
@@ -303,9 +320,11 @@ test('CLI 标题请求使用配置的 DSH 原生默认模型，重概括与日�
     assert.equal(call.sessionId, f.request.sessionId)
     assert.equal(call.purpose, 'session-title')
   }
-  assert.deepEqual(f.calls[1].messages.at(-2).source, { kind: 'model', provider: 'native-provider', model: 'native-model' })
+  assert.equal(f.calls[1].messages, f.request.messages, '重试必须保留单条 dsh-session-title-llm 用户消息以满足 V4 日志校验')
+  assert.match(f.calls[1].system, /重新概括完整主题/u)
   assert.equal(f.logs.length, 2)
   assert.ok(f.logs.every((log) => log.data.route.provider === 'native-provider' && log.data.route.model === 'native-model'))
+  assert.ok(f.logs.every((log) => Array.isArray(log.data.messages) && log.data.messages.length === 1))
   assert.equal(f.request.provider, 'codingns-cli-claude-code', '保留原生冻结请求')
 })
 
@@ -490,7 +509,9 @@ test('超长结果重新概括一次，完整版本名称不靠截取获得', as
   f.adapter.setEnabled(true)
   assert.equal(await output(f.ctx.llm.stream(f.request)), '发布 0.2.1-beta.7 并同步版本')
   assert.equal(f.calls.length, 2)
-  assert.match(f.calls[1].messages.at(-1).content[0].text, /重新概括完整主题/u)
+  assert.equal(f.calls[1].messages, f.request.messages)
+  assert.match(f.calls[1].system, /重新概括完整主题/u)
+  assert.ok(f.logs.filter((event) => event.type === 'session/title-llm-request').every((event) => event.data.messages.length === 1))
   assert.equal(f.logs.filter((event) => event.type === 'session/title').length, 0, '成功结果仍交给 DSH 接纳和保存')
 })
 
@@ -925,4 +946,606 @@ test('设置面板显示优化开关，主模块关闭和只读状态禁用输�
     assert.match(input, /checked/u)
     assert.equal(input.includes('disabled'), !enabled || !writable)
   }
+})
+
+/** 按 DSH V4 `dsh-session-format-v3-to-v4` `titleSources()` 契约严格校验落盘事件。 */
+function assertV4TitleLogValid(events: readonly { readonly seq: number; readonly type: string; readonly data: any }[]): void {
+  const bySeq = new Map(events.map((event) => [event.seq, event]))
+  for (let i = 1; i < events.length; i += 1) {
+    assert.ok(events[i]!.seq > events[i - 1]!.seq, 'V4 事件序号必须严格递增')
+  }
+  for (const event of events) {
+    if (event.type !== 'session/title' && event.type !== 'session/title-llm-request') continue
+    const refs = event.data?.messageSeqs
+    assert.ok(Array.isArray(refs), `${event.type} 必须携带 messageSeqs 数组`)
+    if (event.type === 'session/title') {
+      assert.equal(refs.length === 0, event.data?.source?.kind === 'user', '仅 user 标题允许空 messageSeqs')
+    }
+    const seen = new Set<number>()
+    for (const seq of refs) {
+      assert.ok(Number.isSafeInteger(seq) && seq >= 0 && seq < event.seq, `引用 seq=${seq} 必须早于事件 seq=${event.seq}`)
+      assert.equal(seen.has(seq), false, 'messageSeqs 不得重复')
+      seen.add(seq)
+      const source = bySeq.get(seq)
+      assert.equal(source?.type, 'user/message', `seq=${seq} 必须指向 user/message`)
+      assert.equal(source?.data?.source?.kind, 'user', `seq=${seq} 必须指向人工消息`)
+    }
+    if (event.type === 'session/title-llm-request') {
+      const messages = event.data?.messages
+      assert.ok(refs.length > 0, 'session/title-llm-request 必须引用至少一条人类消息')
+      assert.ok(Array.isArray(messages) && messages.length === 1, 'V4 要求 session/title-llm-request 仅含 1 条消息')
+      const [message] = messages
+      assert.equal(message?.role, 'user')
+      assert.equal(message?.source?.kind, 'dsh-session-title-llm')
+      assert.ok(Array.isArray(message?.content) && message.content.length === 1)
+      assert.equal(message.content[0]?.type, 'text')
+      assert.equal(typeof message.content[0]?.text, 'string')
+    }
+  }
+}
+
+test('超长首条消息摘要严格满足 UTF-8、JSON 转义、国旗/ZWJ/组合音标字素边界与大文本预算', () => {
+  const prefixBytes = Buffer.byteLength('Generate the session title from this JSON array of human messages:\n[{"seq":10,"text":""}]', 'utf8')
+  const exactAscii = 'a'.repeat(DSH_SESSION_TITLE_MAX_INPUT_BYTES - prefixBytes)
+  assert.equal(isOversizedSessionTitleInput(10, exactAscii), false, '恰好 4096 字节不越界')
+  assert.equal(isOversizedSessionTitleInput(10, `${exactAscii}b`), true, '4097 字节视为超限')
+
+  // 委派消息总长度超 4096，但剥离委派协议壳后真实任务在预算内时应完整保留且不标 truncated。
+  const taskFits = `从 main 分支修复三个 Host 稳定性隐患：\n${'排查未捕获 Promise 异常与 Socket 错误处理细节。'.repeat(50)}`
+  const wrappedFits = buildDelegationInstruction(taskFits, [{
+    adapterId: 'codex', label: 'Codex', modelId: 'wz/gpt-6.3-astra', effortId: 'medium', capabilities: ['stream', 'resume'],
+  }])
+  assert.equal(isOversizedSessionTitleInput(10, wrappedFits), true)
+  const condensedFits = condenseOversizedSessionTitleInput(wrappedFits, 10)
+  assert.ok(condensedFits)
+  assert.equal(condensedFits.truncated, false)
+  assert.equal(condensedFits.text.includes('[CodingNS delegation instructions]'), false)
+  assert.equal(condensedFits.text.includes('Allowed external Agents:'), false)
+  assert.ok(Buffer.byteLength(condensedFits.framed, 'utf8') <= SESSION_TITLE_CONDENSED_FRAME_MAX_BYTES)
+
+  // 正文极长且包含中文、emoji、大量 Windows 路径反斜杠与双引号转义时，仍严格遵守预算且保留头尾语义。
+  const longText = [
+    '开头需求：修复工作区远程会话的标题生成异常。',
+    String.raw`路径 "C:\开发\超长日志\错误堆栈\test.log" `.repeat(120),
+    '😀🚀'.repeat(400),
+    '结尾补充：完成后需要交由 Codex 做回归审查。',
+  ].join('\n')
+  assert.equal(isOversizedSessionTitleInput(10, longText), true)
+  const condensedLong = condenseOversizedSessionTitleInput(longText, 10)
+  assert.ok(condensedLong)
+  assert.equal(condensedLong.truncated, true)
+  assert.ok(Buffer.byteLength(condensedLong.framed, 'utf8') <= SESSION_TITLE_CONDENSED_FRAME_MAX_BYTES)
+  assert.match(condensedLong.text, /^开头需求：修复工作区远程会话的标题生成异常。/u)
+  assert.match(condensedLong.text, /\.\.\.\[omitted\]\.\.\./u)
+  assert.match(condensedLong.text, /完成后需要交由 Codex 做回归审查。$/u)
+  const parsed = JSON.parse(condensedLong.framed.slice(condensedLong.framed.indexOf('[')))
+  assert.deepEqual(parsed.map((item: any) => item.seq), [10])
+  assert.equal(/\p{Surrogate}/u.test(condensedLong.text), false)
+
+  // 尾部连续国旗（区域指示符）、ZWJ 家庭表情与合成音标不得错配或切碎。
+  const flags = condenseOversizedSessionTitleInput('a'.repeat(5000) + '🇨🇦'.repeat(600), 10)
+  assert.ok(flags)
+  const flagTail = flags.text.split('\n...[omitted]...\n')[1] ?? ''
+  assert.ok(flagTail.length > 0 && flagTail === '🇨🇦'.repeat(flagTail.length / '🇨🇦'.length), `国旗配对不能错位: ${flagTail.slice(0, 16)}`)
+
+  const zwj = condenseOversizedSessionTitleInput('a'.repeat(5000) + '👨‍👩‍👧‍👦'.repeat(400), 10)
+  assert.ok(zwj)
+  const zwjTail = zwj.text.split('\n...[omitted]...\n')[1] ?? ''
+  assert.ok(zwjTail.length > 0 && zwjTail === '👨‍👩‍👧‍👦'.repeat(zwjTail.length / '👨‍👩‍👧‍👦'.length), `ZWJ 家庭表情不能截断: ${zwjTail.slice(0, 16)}`)
+
+  const combining = condenseOversizedSessionTitleInput('a'.repeat(5000) + 'e\u0301'.repeat(2000), 10)
+  assert.ok(combining)
+  const combiningTail = combining.text.split('\n...[omitted]...\n')[1] ?? ''
+  assert.ok(combiningTail.length > 0 && combiningTail === 'e\u0301'.repeat(combiningTail.length / 'e\u0301'.length), '合成音标不能以孤立附标开头')
+
+  // 空格后紧跟合成音标时，初始规整、词边界与去空白逻辑都不得把空格剥离从而留下孤立的 U+0301。
+  const spaceCombining = condenseOversizedSessionTitleInput('a'.repeat(5000) + ' \u0301' + 'z'.repeat(950), 10)
+  assert.ok(spaceCombining)
+  const spaceCombiningTail = spaceCombining.text.split('\n...[omitted]...\n')[1] ?? ''
+  assert.equal(/^\p{M}/u.test(spaceCombiningTail), false, `尾部不得以孤立组合音标开头: codePoint=${spaceCombiningTail.codePointAt(0)}`)
+
+  const leadingSpaceCombining = condenseOversizedSessionTitleInput(' \u0301' + 'a'.repeat(5000), 10)
+  assert.ok(leadingSpaceCombining)
+  assert.equal(/^\p{M}/u.test(leadingSpaceCombining.text), false, '开头不得把空格剥离留下孤立组合音标')
+  assert.ok(leadingSpaceCombining.text.startsWith(' \u0301'))
+
+  const newlineSpaceCombining = condenseOversizedSessionTitleInput('x\n \u0301' + 'a'.repeat(5000), 10)
+  assert.ok(newlineSpaceCombining)
+  assert.ok(newlineSpaceCombining.text.startsWith('x\n \u0301'), '换行后的空格+组合音标不得被拆开')
+
+  // 多消息 all-prompts 场景在带 currentTitle 封装时同样严格受限于目标字节预算且保留 seq 顺序。
+  const multi = condenseOversizedSessionTitleMessages([
+    { seq: 10, text: '首轮超长背景说明：' + '排查日志与架构细节。'.repeat(220) },
+    { seq: 20, text: '中间补充一条验证步骤。' },
+    { seq: 30, text: '最新目标：改为只修复工作区标题生成。' },
+  ], 2048, '排查日志与架构细节')
+  assert.ok(multi)
+  assert.equal(multi.truncated, true)
+  assert.ok(Buffer.byteLength(formatSessionTitlePromptFrame(multi.messages, '排查日志与架构细节'), 'utf8') <= 2048)
+  assert.equal(multi.messages[0]?.seq, 10)
+  assert.equal(multi.messages.at(-1)?.seq, 30)
+
+  // 空内容或仅有裸委派标记返回 undefined。
+  assert.equal(condenseOversizedSessionTitleInput('[CodingNS delegation instructions]', 10), undefined)
+  assert.equal(condenseOversizedSessionTitleInput('   \u001b[31m\u001b[0m  ', 10), undefined)
+})
+
+/** 构造贴近 DSH 0.4.0-rc.1 的 SessionTitleService + executeSessionTitleLlm + auxiliary slot 集成环境。 */
+async function createNativeTitleHarness(options: {
+  readonly automatic?: 'first-prompt' | 'all-prompts'
+  readonly maxInputBytes?: number
+  readonly replies: Reply[]
+  readonly slotResolve?: (primary: { provider: string; model: string }, signal?: AbortSignal) => Promise<{
+    readonly route: { readonly provider: string; readonly model: string }
+    readonly reasoningEffort?: string
+  }>
+  readonly agentDefaultModel?: unknown
+  readonly registerBeforeAdapter?: boolean
+}) {
+  const automatic = options.automatic ?? 'first-prompt'
+  const maxInputBytes = options.maxInputBytes ?? 4096
+  const calls: any[] = []
+  const sessionEvents: { seq: number; type: string; data: any }[] = []
+  let seq = 0
+  let titleSnapshot: any
+  const app = new Context()
+
+  const session: any = {
+    id: 'session-native-1',
+    header: { id: 'session-native-1', isSeeded: false },
+    snapshotEvents: () => [...sessionEvents],
+    append(type: string, data: any) {
+      seq += 1
+      const event = { seq, type, data }
+      sessionEvents.push(event)
+      if (type === 'session/title') titleSnapshot = { ...data, eventSeq: seq }
+      return event
+    },
+  }
+
+  const llm = {
+    listProviders: () => [],
+    listModels: async () => [],
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] } }),
+    stream(req: any): AsyncIterable<any> {
+      return (app as any).waterfall(llm, 'llm/stream', req, async function* () {
+        calls.push(req)
+        const reply = options.replies.shift() ?? '默认标题'
+        if (reply instanceof Error) throw reply
+        if (typeof reply === 'function') { yield* reply(req); return }
+        yield { type: 'text-delta', index: 0, text: reply }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })
+    },
+  }
+
+  class MockSessionTitleService extends Service {
+    registration: any = undefined
+    constructor(ctx: Context) { super(ctx, 'sessionTitle') }
+    get() { return titleSnapshot }
+    register(provider: any) {
+      const reg = { provider, active: new Set(), closing: false }
+      this.registration = reg
+      return () => {
+        reg.closing = true
+        if (this.registration === reg) this.registration = undefined
+      }
+    }
+  }
+
+  await app.plugin(MockSessionTitleService)
+  await app.plugin((ctx) => {
+    ctx.provide('llm', llm)
+    ctx.provide('sessions', { get: (id: string) => id === session.id ? session : undefined })
+    ctx.provide('agentDefaultModel', { currentSelection: () => options.agentDefaultModel })
+  })
+
+  const makeProvider = (mode: 'first-prompt' | 'all-prompts') => ({
+    id: mode === 'first-prompt' ? 'session-title-first-prompt-llm' : 'session-title-all-prompts-llm',
+    automatic: mode,
+    async generate(req: any) {
+      req.signal?.throwIfAborted()
+      const selected = mode === 'first-prompt' ? req.messages.slice(0, 1) : req.messages
+      const anchor = mode === 'all-prompts' && req.currentTitle?.source.kind === 'provider'
+        ? req.currentTitle.title : undefined
+      const framed = formatSessionTitlePromptFrame(selected, anchor)
+      const bytes = Buffer.byteLength(framed, 'utf8')
+      if (bytes > maxInputBytes) {
+        throw new Error(`session-title-llm: input is ${bytes} bytes, exceeding maxInputBytes ${maxInputBytes}`)
+      }
+      const resolved = options.slotResolve
+        ? await options.slotResolve(req.route, req.signal)
+        : { route: req.route, reasoningEffort: 'off' }
+      req.signal?.throwIfAborted()
+      const messages = Object.freeze([{
+        role: 'user',
+        id: `msg-${seq + 1}`,
+        source: { kind: 'dsh-session-title-llm' },
+        content: [{ type: 'text', text: framed }],
+      }])
+      const streamReq = Object.freeze({
+        provider: resolved.route.provider,
+        model: resolved.route.model,
+        ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
+        maxTokens: 4096,
+        messages,
+        system: 'DSH native title prompt',
+        sessionId: req.session.id,
+        purpose: 'session-title',
+        signal: req.signal,
+      })
+      req.session.append('session/title-llm-request', {
+        titleProvider: mode === 'first-prompt' ? 'session-title-first-prompt-llm' : 'session-title-all-prompts-llm',
+        messageSeqs: selected.map((m: any) => m.seq),
+        route: resolved.route,
+        system: streamReq.system,
+        messages,
+        maxTokens: 4096,
+        ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
+      })
+      let text = ''
+      for await (const chunk of llm.stream(streamReq)) {
+        if (chunk.type === 'text-delta') text += chunk.text
+      }
+      const normalized = normalizeGeneratedSessionTitle(text)
+      if (!normalized) throw new Error('session-title-llm: title model produced no text')
+      return {
+        title: normalized,
+        messageSeqs: selected.map((m: any) => m.seq),
+        model: resolved.route,
+      }
+    },
+  })
+
+  const registerProvider = async (mode = automatic) => {
+    let disposeProvider: (() => void) | undefined
+    await app.plugin((ctx) => {
+      ctx.inject(['sessionTitle'], (child) => {
+        disposeProvider = (child as any).sessionTitle.register(makeProvider(mode))
+      })
+    })
+    return () => disposeProvider?.()
+  }
+
+  let disposeInitialProvider: (() => void) | undefined
+  if (options.registerBeforeAdapter !== false) {
+    disposeInitialProvider = await registerProvider(automatic)
+  }
+
+  let adapter!: ReturnType<typeof createSessionTitleOptimizationAdapter>
+  await app.plugin((ctx) => {
+    adapter = createSessionTitleOptimizationAdapter(ctx, '0.4.0-rc.1')
+  })
+  assert.ok(adapter)
+
+  if (options.registerBeforeAdapter === false) {
+    disposeInitialProvider = await registerProvider(automatic)
+  }
+
+  const runProvider = async (
+    messages: readonly { seq: number; text: string }[],
+    route: { provider: string; model: string },
+    signal?: AbortSignal,
+  ) => {
+    const svc = (app as any).get('sessionTitle')
+    const result = await svc.registration.provider.generate({
+      session,
+      messages,
+      route,
+      ...(titleSnapshot === undefined ? {} : { currentTitle: titleSnapshot }),
+      signal,
+    })
+    session.append('session/title', {
+      title: result.title,
+      messageSeqs: [...result.messageSeqs],
+      source: { kind: 'provider', provider: svc.registration.provider.id, model: result.model },
+    })
+    return result
+  }
+
+  return {
+    app,
+    session,
+    sessionEvents,
+    calls,
+    adapter: adapter!,
+    read: () => titleSnapshot,
+    registerProvider,
+    runProvider,
+    dispose: async () => {
+      adapter!.dispose()
+      disposeInitialProvider?.()
+      await app.fiber.dispose()
+    },
+  }
+}
+
+test('超长首条消息在原生提供方边界摘要重入：保留专用辅助标题槽位、支持重试且满足 V4 校验', async (t) => {
+  // 场景 1：DSH 配置了独立的 session-title 辅助模型槽位，且首轮返回不可见零宽字符后重试成功。
+  const h = await createNativeTitleHarness({
+    replies: ['\u200B\uFEFF', '排查局域网代理鉴权异常'],
+    slotResolve: async () => ({
+      route: { provider: 'dedicated-title-provider', model: 'fast-title-v2' },
+      reasoningEffort: 'low',
+    }),
+  })
+  t.after(() => h.dispose())
+  h.adapter.setEnabled(true)
+
+  const hugePrompt = [
+    '排查局域网代理鉴权绕过问题。',
+    '详细堆栈与复现记录：'.repeat(300),
+    '最后补充回归测试。',
+  ].join('\n')
+  const userEv = h.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: hugePrompt }] })
+  h.session.append('session/title', { title: '排查局域网代理鉴权绕过', messageSeqs: [userEv.seq], source: { kind: 'fallback' } })
+
+  await h.runProvider([{ seq: userEv.seq, text: hugePrompt }], { provider: 'codingns-cli-antigravity', model: 'gemini-4-neon' })
+
+  // 必须使用 DSH 专用 session-title 辅助槽位及其 reasoningEffort，而不是强行改道或覆盖档位。
+  assert.equal(h.calls.length, 2)
+  for (const call of h.calls) {
+    assert.equal(call.provider, 'dedicated-title-provider')
+    assert.equal(call.model, 'fast-title-v2')
+    assert.equal(call.reasoningEffort, 'low')
+    assert.ok(call.system.includes(SESSION_TITLE_EXCERPT_HINT))
+    assert.equal(call.messages.length, 1)
+  }
+  assert.match(h.calls[1].system, /重新概括完整主题/u)
+  assert.equal(h.read().title, '排查局域网代理鉴权异常')
+  assert.deepEqual(h.read().source, {
+    kind: 'provider',
+    provider: 'session-title-first-prompt-llm',
+    model: { provider: 'dedicated-title-provider', model: 'fast-title-v2' },
+  })
+  assertV4TitleLogValid(h.sessionEvents)
+})
+
+test('超长委派首消息在槽位回落外部 CLI 时改道原生默认模型，剥离协议壳，失败时清洗委派兜底', async (t) => {
+  const delegatedTask = `从 main 新开分支修复 Host 进程未捕获异常并交由 \`@agent:codex\` 审查：\n${'检查所有 Socket 与 Promise 异常路径。'.repeat(160)}`
+  const delegatedMessage = buildDelegationInstruction(delegatedTask, [{
+    adapterId: 'codex', label: 'Codex', modelId: 'wz/gpt-6.3-astra', effortId: 'medium', capabilities: ['stream'],
+  }])
+
+  // 1. 成功路径（后注册提供方场景，验证 register() 拦截动态注册）
+  const hOk = await createNativeTitleHarness({
+    registerBeforeAdapter: false,
+    replies: ['修复 Host 异常并交由 Codex 审查'],
+    slotResolve: async (primary) => ({ route: primary }),
+    agentDefaultModel: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+  })
+  t.after(() => hOk.dispose())
+  hOk.adapter.setEnabled(true)
+
+  const u1 = hOk.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: delegatedMessage }] })
+  hOk.session.append('session/title', { title: '[CodingNS delegation instructions] Task:', messageSeqs: [u1.seq], source: { kind: 'fallback' } })
+  await hOk.runProvider([{ seq: u1.seq, text: delegatedMessage }], { provider: 'codingns-cli-antigravity', model: 'gemini-4-neon' })
+
+  assert.equal(hOk.calls.length, 1)
+  assert.equal(hOk.calls[0].provider, 'deepseek-official')
+  assert.equal(hOk.calls[0].model, 'deepseek-flash')
+  assert.equal(hOk.calls[0].reasoningEffort, 'off')
+  const sentPrompt = hOk.calls[0].messages[0].content[0].text as string
+  assert.equal(sentPrompt.includes('[CodingNS delegation instructions]'), false)
+  assert.ok(sentPrompt.includes('@Codex'))
+  assert.equal(hOk.read().title, '修复 Host 异常并交由 Codex 审查')
+  assertV4TitleLogValid(hOk.sessionEvents)
+
+  // 2. 失败路径（slot.resolve 在进入 llm/stream 前抛错，以及 llm/stream 内模型报错，均清洗委派兜底且不伪造 provider）
+  for (const mode of ['slot-error', 'llm-error'] as const) {
+    const hFail = await createNativeTitleHarness({
+      replies: [new Error('upstream unavailable')],
+      slotResolve: mode === 'slot-error'
+        ? async () => { throw new Error('auxiliary slot unavailable') }
+        : async (primary) => ({ route: primary }),
+      agentDefaultModel: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    })
+    t.after(() => hFail.dispose())
+    hFail.adapter.setEnabled(true)
+
+    const u2 = hFail.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: delegatedMessage }] })
+    hFail.session.append('session/title', { title: '[CodingNS delegation instructions] Task:', messageSeqs: [u2.seq], source: { kind: 'fallback' } })
+    await assert.rejects(
+      hFail.runProvider([{ seq: u2.seq, text: delegatedMessage }], { provider: 'codingns-cli-antigravity', model: 'gemini-4-neon' }),
+      mode === 'slot-error' ? /auxiliary slot unavailable/u : /upstream unavailable/u,
+    )
+    assert.equal(hFail.read().source.kind, 'fallback')
+    assert.equal(hFail.read().title.includes('[CodingNS delegation instructions]'), false)
+    assert.match(hFail.read().title, /^从 main 新开分支修复 Host 进程未捕获异常并交由 @Codex 审查/u)
+    assertV4TitleLogValid(hFail.sessionEvents)
+  }
+})
+
+test('关闭开关、高上限延迟原生槽位、all-prompts 超长多轮与停用/释放取消均保持精确边界', async (t) => {
+  const hugePrompt = '超长首条消息内容。'.repeat(300)
+
+  // 1. 开关关闭时直接透传原生 maxInputBytes 拒绝，不摘要也不调用模型。
+  const hOff = await createNativeTitleHarness({ replies: ['不该生成'] })
+  t.after(() => hOff.dispose())
+  const uOff = hOff.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: hugePrompt }] })
+  await assert.rejects(
+    hOff.runProvider([{ seq: uOff.seq, text: hugePrompt }], { provider: 'deepseek-official', model: 'deepseek-chat' }),
+    /exceeding maxInputBytes 4096/u,
+  )
+  assert.equal(hOff.calls.length, 0)
+
+  // 2. 自定义宿主提高 maxInputBytes 且 slot.resolve 耗时多轮事件循环时，原生调用一次完成，绝不重复调用。
+  const hLarge = await createNativeTitleHarness({
+    maxInputBytes: 32768,
+    replies: ['大上限原生单次生成标题'],
+    slotResolve: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      return { route: { provider: 'deepseek-official', model: 'deepseek-chat' }, reasoningEffort: 'off' }
+    },
+  })
+  t.after(() => hLarge.dispose())
+  hLarge.adapter.setEnabled(true)
+  const uLarge = hLarge.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: hugePrompt }] })
+  await hLarge.runProvider([{ seq: uLarge.seq, text: hugePrompt }], { provider: 'deepseek-official', model: 'deepseek-chat' })
+  assert.equal(hLarge.calls.length, 1)
+  assert.equal(hLarge.calls[0].system.includes(SESSION_TITLE_EXCERPT_HINT), false)
+  assert.equal(hLarge.read().title, '大上限原生单次生成标题')
+  assertV4TitleLogValid(hLarge.sessionEvents)
+
+  // 3. all-prompts 模式在多轮累计超 4096 字节时保留 currentTitle 上下文并生成合法 V4 记录。
+  const hAll = await createNativeTitleHarness({
+    automatic: 'all-prompts',
+    replies: ['改为修复标题摘要逻辑'],
+  })
+  t.after(() => hAll.dispose())
+  hAll.adapter.setEnabled(true)
+  const m1 = hAll.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '旧话题：' + '排查网络问题。'.repeat(250) }] })
+  hAll.session.append('session/title', { title: '排查网络问题', messageSeqs: [m1.seq], source: { kind: 'provider', provider: 'session-title-all-prompts-llm' } })
+  const m2 = hAll.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '新话题：改为修复超长消息标题摘要逻辑' }] })
+  await hAll.runProvider([{ seq: m1.seq, text: m1.data.content[0].text }, { seq: m2.seq, text: m2.data.content[0].text }], {
+    provider: 'deepseek-official', model: 'deepseek-chat',
+  })
+  assert.equal(hAll.calls.length, 1)
+  assert.match(hAll.calls[0].system, /会话当前标题是「排查网络问题」/u)
+  assert.equal(hAll.read().title, '改为修复标题摘要逻辑')
+  assert.deepEqual(hAll.read().messageSeqs, [m1.seq, m2.seq])
+  assertV4TitleLogValid(hAll.sessionEvents)
+
+  // 4. 在摘要重入的 slot.resolve 阶段停用开关或释放适配器，应立即中止且还原原生 registration.provider。
+  let slotStarted!: () => void
+  const slotReady = new Promise<void>((resolve) => { slotStarted = resolve })
+  const hAbort = await createNativeTitleHarness({
+    replies: ['不该完成'],
+    slotResolve: async (_primary, signal) => {
+      slotStarted()
+      await new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+      return { route: { provider: 'deepseek-official', model: 'deepseek-chat' } }
+    },
+  })
+  t.after(() => hAbort.dispose())
+  hAbort.adapter.setEnabled(true)
+  const uAbort = hAbort.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: hugePrompt }] })
+  hAbort.session.append('session/title', { title: '原始兜底标题', messageSeqs: [uAbort.seq], source: { kind: 'fallback' } })
+  const pending = hAbort.runProvider([{ seq: uAbort.seq, text: hugePrompt }], { provider: 'deepseek-official', model: 'deepseek-chat' })
+  await slotReady
+  hAbort.adapter.dispose()
+  await assert.rejects(pending, /disabled/u)
+  assert.equal(hAbort.read().title, '原始兜底标题')
+  assert.equal(hAbort.calls.length, 0)
+  // 释放后原生提供方被完整还原：再次执行超长输入直接抛原生 maxInputBytes 错。
+  await assert.rejects(
+    hAbort.runProvider([{ seq: uAbort.seq, text: hugePrompt }], { provider: 'deepseek-official', model: 'deepseek-chat' }),
+    /exceeding maxInputBytes 4096/u,
+  )
+})
+
+test('Cordis 释放后彻底还原 register 拦截、保留类实例 getter 提供方、不覆盖准备期间的新兜底、重试草稿不切碎代理对', async (t) => {
+  // 1. 释放适配器后注销旧提供方再注册新提供方，新提供方必须保持原始引用身份（不被已释放的适配器再次包装）。
+  const hDispose = await createNativeTitleHarness({ replies: ['ok'] })
+  t.after(() => hDispose.dispose())
+  const svc = (hDispose.app as any).get('sessionTitle')
+  hDispose.adapter.dispose()
+  const freshProvider = {
+    id: 'session-title-fresh',
+    automatic: 'first-prompt',
+    async generate() { return { title: 'x', messageSeqs: [1] } },
+  }
+  await hDispose.app.plugin((ctx) => {
+    ctx.inject(['sessionTitle'], (child) => {
+      ;(child as any).sessionTitle.register(freshProvider)
+    })
+  })
+  assert.equal(svc.registration.provider, freshProvider, '适配器释放后新注册的提供方不得继续被旧闭包包装')
+
+  // 2. 带私有字段原型 getter 的类实例提供方与冻结提供方在包装与校验下均保持完整可用（含关闭优化开关）。
+  const hClass = await createNativeTitleHarness({ registerBeforeAdapter: false, replies: ['类提供方摘要标题'] })
+  t.after(() => hClass.dispose())
+  class ClassTitleProvider {
+    #id = 'class-title-provider'
+    #automatic = 'first-prompt'
+    #limit = 4096
+    get id() { return this.#id }
+    get automatic() { return this.#automatic }
+    async generate(req: any) {
+      const first = req.messages[0]
+      const framed = formatSessionTitlePromptFrame([first])
+      const bytes = Buffer.byteLength(framed, 'utf8')
+      if (bytes > this.#limit) throw new Error(`session-title-llm: input is ${bytes} bytes, exceeding maxInputBytes ${this.#limit}`)
+      return { title: '类提供方摘要标题', messageSeqs: [first.seq] }
+    }
+  }
+  const classProvider = new ClassTitleProvider()
+  const classSvc = (hClass.app as any).get('sessionTitle')
+  let disposeClassProvider!: () => void
+  await hClass.app.plugin((ctx) => {
+    ctx.inject(['sessionTitle'], (child) => {
+      disposeClassProvider = (child as any).sessionTitle.register(classProvider)
+    })
+  })
+  assert.equal(classSvc.registration.provider.id, 'class-title-provider')
+  assert.equal(classSvc.registration.provider.automatic, 'first-prompt')
+  hClass.adapter.setEnabled(true)
+  const classRes = await classSvc.registration.provider.generate({
+    session: hClass.session,
+    messages: [{ seq: 1, text: '超长类提供方测试。'.repeat(300) }],
+  })
+  assert.equal(classRes.title, '类提供方摘要标题')
+  disposeClassProvider()
+
+  const frozenProvider = Object.freeze({
+    id: 'frozen-title-provider',
+    automatic: 'first-prompt',
+    async generate(req: any) {
+      const first = req.messages[0]
+      const framed = formatSessionTitlePromptFrame([first])
+      const bytes = Buffer.byteLength(framed, 'utf8')
+      if (bytes > 4096) throw new Error(`session-title-llm: input is ${bytes} bytes, exceeding maxInputBytes 4096`)
+      return { title: '冻结提供方摘要标题', messageSeqs: [first.seq] }
+    },
+  })
+  await hClass.app.plugin((ctx) => {
+    ctx.inject(['sessionTitle'], (child) => {
+      ;(child as any).sessionTitle.register(frozenProvider)
+    })
+  })
+  assert.equal(classSvc.registration.provider.id, 'frozen-title-provider')
+  assert.equal(classSvc.registration.provider.automatic, 'first-prompt')
+  const frozenRes = await classSvc.registration.provider.generate({
+    session: hClass.session,
+    messages: [{ seq: 1, text: '超长冻结提供方测试。'.repeat(300) }],
+  })
+  assert.equal(frozenRes.title, '冻结提供方摘要标题')
+
+  // 3. slot.resolve 期间写入了更新的 fallback 修订（rev 2），随后模型流失败时不得覆盖 rev 2。
+  let writeNewerFallback!: () => void
+  const hRev = await createNativeTitleHarness({
+    replies: [new Error('stream failed after preparation')],
+    slotResolve: async () => {
+      writeNewerFallback()
+      return { route: { provider: 'deepseek-official', model: 'deepseek-chat' }, reasoningEffort: 'off' }
+    },
+  })
+  t.after(() => hRev.dispose())
+  hRev.adapter.setEnabled(true)
+  const delegatedMessage = buildDelegationInstruction(
+    `准备阶段有更新兜底的任务，${'附加说明内容。'.repeat(200)}`,
+    [{ adapterId: 'codex', label: 'Codex', capabilities: ['stream'] }],
+  )
+  const uRev = hRev.session.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: delegatedMessage }] })
+  hRev.session.append('session/title', { title: '[CodingNS delegation instructions] Task:', messageSeqs: [uRev.seq], source: { kind: 'fallback' } })
+  writeNewerFallback = () => {
+    hRev.session.append('session/title', { title: '准备阶段已更新的较新兜底', messageSeqs: [uRev.seq], source: { kind: 'fallback' } })
+  }
+  await assert.rejects(
+    hRev.runProvider([{ seq: uRev.seq, text: delegatedMessage }], { provider: 'deepseek-official', model: 'deepseek-chat' }),
+    /stream failed after preparation/u,
+  )
+  assert.equal(hRev.read().title, '准备阶段已更新的较新兜底')
+  assert.equal(hRev.read().source.kind, 'fallback')
+  assertV4TitleLogValid(hRev.sessionEvents)
+
+  // 4. 重试草稿预览在 199 个 ASCII 字符 + emoji 处截断时不得产生孤立代理项。
+  const fSurrogate = fixture(['x'.repeat(199) + '🚀' + 'tail', '修复代理项截断问题'])
+  t.after(() => fSurrogate.adapter.dispose())
+  fSurrogate.adapter.setEnabled(true)
+  assert.equal(await output(fSurrogate.ctx.llm.stream(fSurrogate.request)), '修复代理项截断问题')
+  assert.equal(fSurrogate.calls.length, 2)
+  assert.equal(/\p{Surrogate}/u.test(fSurrogate.calls[1].system), false, '重试提示不得包含孤立 UTF-16 代理项')
 })
