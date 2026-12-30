@@ -242,3 +242,152 @@ test('Git responsive styles keep a stable scrollport and preserve the two-column
   assert.ok(css.includes(`.${gitPanelClass.columnSwitch}{display:none}`))
   assert.ok(css.includes('[data-active-column]>[data-git-column]{display:flex}'))
 })
+
+function mountVisibilityPanel(t: any, sessionId: string) {
+  const registered = new Map<string, { component: (props: any) => ReactElement; props: any }>()
+  const snapshot = { items: [{ workspaceId: `${sessionId}-workspace`, sessionIds: [sessionId] }] }
+  const context = {
+    get: () => ({ list: { getSnapshot: () => snapshot, subscribe: () => () => undefined } }),
+    sidebarRight: {},
+    sidebarRightTabs: { register: () => () => undefined },
+    slots: {
+      inject: (_name: string, install: () => () => void) => install(),
+      register(options: any, component: (props: any) => ReactElement) {
+        registered.set(options.name, { component, props: options.inject() })
+        return () => undefined
+      },
+    },
+  }
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem: () => undefined } })
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = { statusCalls: 0, visible: true as boolean | undefined, holdNextStatus: false, release: undefined as (() => void) | undefined }
+  const rpc = {
+    async call(_channel: string, endpoint: string) {
+      if (endpoint === 'git/status') {
+        state.statusCalls++
+        if (state.holdNextStatus) {
+          state.holdNextStatus = false
+          await new Promise<void>((resolve) => { state.release = resolve })
+        }
+      }
+      const values: Record<string, unknown> = {
+        'git/worktrees': { worktrees: [] },
+        'git/status': { snapshot: { enabled: true }, changes: [] },
+        'git/history': { items: [], totalCount: 0 },
+        'git/branches': { currentBranch: 'main', local: [], remote: [] },
+      }
+      return { ok: true, value: values[endpoint] }
+    },
+  }
+  const disposeUi = registerGitManagementUi(context as never, { rpc: rpc as never })
+  t.after(disposeUi)
+  const panel = registered.get('sidebar.right.pane.tab')!
+  const signal = new AbortController().signal
+  const view = createHookRenderer(panel.component, {
+    ...panel.props,
+    sessionId,
+    // Older hosts omit `visible`; `undefined` must behave like a visible tab.
+    useTabInfo: () => ({ tab: state.visible === undefined ? { signal } : { signal, visible: state.visible } }),
+  })
+  let disposed = false
+  const dispose = () => { if (!disposed) { disposed = true; view.dispose() } }
+  t.after(dispose)
+  const settle = async (): Promise<void> => {
+    for (let index = 0; index < 5; index++) await new Promise((resolve) => setImmediate(resolve))
+    if (!disposed) view.render()
+  }
+  const advance = async (ms: number): Promise<void> => { t.mock.timers.tick(ms); await settle() }
+  const show = async (visible: boolean): Promise<void> => { state.visible = visible; view.render(); await settle() }
+  return { state, view, settle, advance, show, dispose }
+}
+
+test('Git panel stops automatic polling while its tab is hidden and refreshes after the opening animation', async (t) => {
+  const panel = mountVisibilityPanel(t, 'git-visible-session')
+  panel.view.render()
+  await panel.settle()
+  assert.equal(panel.state.statusCalls, 1, 'the panel loads once when it mounts')
+  await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 2, 'a visible panel keeps polling')
+
+  await panel.show(false)
+  for (let index = 0; index < 5; index++) await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 2, 'hiding cancels the scheduled round and stops polling')
+
+  await panel.show(true)
+  await panel.advance(399)
+  assert.equal(panel.state.statusCalls, 2, 'no request during the opening animation')
+  await panel.advance(1)
+  assert.equal(panel.state.statusCalls, 3, 'showing the panel refreshes once the animation ends')
+  await panel.advance(4999)
+  assert.equal(panel.state.statusCalls, 3)
+  await panel.advance(1)
+  assert.equal(panel.state.statusCalls, 4, 'polling resumes on the normal interval')
+})
+
+test('Git panel does not let a round scheduled before hiding run during a quick reopen', async (t) => {
+  const panel = mountVisibilityPanel(t, 'git-reopen-session')
+  panel.view.render()
+  await panel.settle()
+  assert.equal(panel.state.statusCalls, 1)
+  await panel.advance(4500)
+  await panel.show(false)
+  await panel.advance(400)
+  await panel.show(true)
+  // The round scheduled at mount would have fired here, 100 ms into the reopen animation.
+  await panel.advance(399)
+  assert.equal(panel.state.statusCalls, 1, 'the stale round must not run inside the animation')
+  await panel.advance(1)
+  assert.equal(panel.state.statusCalls, 2, 'exactly one refresh after the animation')
+})
+
+test('Git panel cancels the pending resume refresh when hidden again or unmounted', async (t) => {
+  const panel = mountVisibilityPanel(t, 'git-flap-session')
+  panel.view.render()
+  await panel.settle()
+  await panel.show(false)
+  await panel.show(true)
+  await panel.advance(200)
+  await panel.show(false)
+  for (let index = 0; index < 3; index++) await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 1, 'hiding again within the delay drops the resume refresh')
+
+  await panel.show(true)
+  await panel.advance(200)
+  panel.dispose()
+  for (let index = 0; index < 3; index++) await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 1, 'unmounting drops the resume refresh and polling')
+})
+
+test('Git panel keeps the previous polling cadence on hosts without tab visibility', async (t) => {
+  const panel = mountVisibilityPanel(t, 'git-legacy-session')
+  panel.state.visible = undefined
+  panel.view.render()
+  await panel.settle()
+  assert.equal(panel.state.statusCalls, 1)
+  for (let index = 0; index < 3; index++) await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 4)
+})
+
+test('Git panel stays paused when hidden while a refresh is still in flight', async (t) => {
+  const panel = mountVisibilityPanel(t, 'git-inflight-session')
+  panel.view.render()
+  await panel.settle()
+  assert.equal(panel.state.statusCalls, 1)
+  panel.state.holdNextStatus = true
+  await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 2, 'the second round is waiting on git/status')
+  assert.notEqual(panel.state.release, undefined)
+  await panel.show(false)
+  panel.state.release!()
+  await panel.settle()
+  for (let index = 0; index < 3; index++) await panel.advance(5000)
+  assert.equal(panel.state.statusCalls, 2, 'the finished round must not schedule another one while hidden')
+  await panel.show(true)
+  await panel.advance(400)
+  assert.equal(panel.state.statusCalls, 3, 'showing the panel refreshes once after the animation')
+})

@@ -6,6 +6,7 @@ import {
   indexTurnExternalStates,
   isHiddenExternalContextNode,
   readContextNodeTurn,
+  readEventSourceTurnStates,
   registerExternalContextInjectionFilter,
   resolveTurnExternalFromEntries,
   shouldHideExternalContextInjection,
@@ -371,6 +372,231 @@ test('registerExternalContextInjectionFilter follows native slot replacement and
   // Unmounting cleans up the eventSource subscription
   inner.dispose()
   assert.equal(eventListeners.size, 0)
+})
+
+/**
+ * Mirrors DSH `MutableSessionEventSource`: each publish creates a snapshot whose
+ * `entries` getter copies the whole window on first read. `materialized` counts copies.
+ */
+function createDshLikeEventSource(initial: readonly unknown[] = []) {
+  let window: readonly unknown[] = initial
+  let revision = 0
+  let materialized = 0
+  const listeners = new Set<() => void>()
+  const makeSnapshot = (change: unknown) => {
+    const current = window
+    let entries: readonly unknown[] | undefined
+    return {
+      get entries() {
+        if (entries === undefined) { materialized += 1; entries = [...current] }
+        return entries
+      },
+      hasMore: false,
+      revision,
+      change,
+    }
+  }
+  let snapshot = makeSnapshot({ kind: 'replace', entries: initial })
+  const publish = (next: readonly unknown[], change: unknown, notify = true) => {
+    window = next
+    revision += 1
+    snapshot = makeSnapshot(change)
+    if (notify) for (const listener of [...listeners]) listener()
+  }
+  return {
+    source: {
+      getSnapshot: () => snapshot,
+      subscribe(listener: () => void) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    },
+    get materialized() { return materialized },
+    get listenerCount() { return listeners.size },
+    get window() { return window },
+    append(entry: unknown, notify = true) { publish([...window, entry], { kind: 'append', entries: [entry] }, notify) },
+    prepend(entries: readonly unknown[]) { publish([...entries, ...window], { kind: 'prepend', entries }) },
+    replace(entries: readonly unknown[]) { publish(entries, { kind: 'replace', entries }) },
+    settle(attemptId: string, entry?: { event: { seq: number } }) {
+      const kept = window.filter((candidate) => {
+        const record = candidate as { type?: string; event?: { data?: { attemptId?: string } } }
+        return record.type !== 'transient' || record.event?.data?.attemptId !== attemptId
+      })
+      if (entry !== undefined) {
+        const index = kept.findIndex((candidate) => ((candidate as { event: { seq: number } }).event.seq > entry.event.seq))
+        if (index < 0) kept.push(entry)
+        else kept.splice(index, 0, entry)
+      }
+      publish(kept, { kind: 'settle-assistant', attemptId, ...(entry === undefined ? {} : { entry }) })
+    },
+  }
+}
+
+let nextSeq = 1
+const durable = (type: string, data: Record<string, unknown>) => ({ type: 'event', event: { type, seq: nextSeq++, time: 0, data } })
+const liveChunk = (attemptId: string, turn: number) => ({
+  type: 'transient',
+  event: { type: 'assistant/live-chunk', seq: nextSeq - 0.5, time: 0, data: { attemptId, turn, step: 1, chunk: { type: 'text', text: 'x' } } },
+})
+
+test('readEventSourceTurnStates folds streamed appends without copying the event window', () => {
+  const feed = createDshLikeEventSource([
+    durable('turn/start', { turn: 1 }),
+    durable('request/context', { provider: 'deepseek-official' }),
+    durable('turn/end', { turn: 1 }),
+  ])
+  assert.equal(readEventSourceTurnStates(feed.source).get(1), false)
+  assert.equal(feed.materialized, 1, 'the first read builds the index from the window once')
+
+  feed.append(durable('turn/start', { turn: 2 }))
+  assert.equal(readEventSourceTurnStates(feed.source).has(2), false)
+  feed.append(durable('request/context', { provider: toCliProviderId('codex') }))
+  assert.equal(readEventSourceTurnStates(feed.source).get(2), true)
+  for (let index = 0; index < 500; index += 1) {
+    feed.append(liveChunk('attempt-2', 2))
+    assert.equal(readEventSourceTurnStates(feed.source).get(2), true)
+  }
+  assert.equal(feed.materialized, 1, 'live chunks must not materialize the window')
+
+  // Settlement that only drops live chunks keeps the incremental path.
+  feed.settle('attempt-2')
+  assert.equal(readEventSourceTurnStates(feed.source).get(2), true)
+  assert.equal(feed.materialized, 1)
+
+  // A durable settlement may be inserted mid-window, so it rebuilds once.
+  feed.append(liveChunk('attempt-3', 2))
+  readEventSourceTurnStates(feed.source)
+  feed.settle('attempt-3', durable('assistant/message', { turn: 2, message: { source: { kind: 'model', provider: toCliProviderId('codex') } } }))
+  assert.equal(readEventSourceTurnStates(feed.source).get(2), true)
+  assert.equal(feed.materialized, 2)
+
+  // Older history changes the fold's starting state, so prepend rebuilds.
+  feed.prepend([durable('turn/start', { turn: 0 }), durable('request/header', { header: { config: { provider: toCliProviderId('claude-code') } } })])
+  assert.equal(readEventSourceTurnStates(feed.source).get(0), true)
+  assert.equal(feed.materialized, 3)
+
+  // A revision the index never saw cannot be folded and rebuilds.
+  feed.append(durable('turn/start', { turn: 3 }), false)
+  feed.append(durable('request/context', { provider: 'deepseek-official' }), false)
+  assert.equal(readEventSourceTurnStates(feed.source).get(3), false)
+  assert.equal(feed.materialized, 4)
+
+  feed.replace([durable('turn/start', { turn: 9 }), durable('request/context', { provider: toCliProviderId('codex') })])
+  assert.deepEqual([...readEventSourceTurnStates(feed.source)], [[9, true]])
+  assert.equal(feed.materialized, 5)
+})
+
+test('readEventSourceTurnStates matches a full scan after every order-sensitive window change', () => {
+  const fullScan = (feed: ReturnType<typeof createDshLikeEventSource>) => [...indexTurnExternalStates([...feed.window]).turns]
+  const assertMatchesFullScan = (feed: ReturnType<typeof createDshLikeEventSource>, step: string) => {
+    assert.deepEqual([...readEventSourceTurnStates(feed.source)], fullScan(feed), step)
+  }
+  const message = (seq: number, turn: number, provider: string) => ({
+    type: 'event',
+    event: { type: 'assistant/message', seq, time: 0, data: { turn, message: { source: { kind: 'model', provider } } } },
+  })
+  const at = (seq: number, type: string, data: Record<string, unknown>) => ({ type: 'event', event: { type, seq, time: 0, data } })
+
+  // A durable settlement with a lower seq lands before newer native evidence, so the native provider wins.
+  const settled = createDshLikeEventSource([at(100, 'turn/start', { turn: 5 }), message(103, 5, 'deepseek-official')])
+  assertMatchesFullScan(settled, 'initial window')
+  settled.append({ type: 'transient', event: { type: 'assistant/live-chunk', seq: 104, time: 0, data: { attemptId: 'late', turn: 5, step: 1, chunk: {} } } })
+  assertMatchesFullScan(settled, 'live chunk')
+  settled.settle('late', message(101, 5, toCliProviderId('codex')) as never)
+  assert.equal(readEventSourceTurnStates(settled.source).get(5), false, 'a tail append would wrongly report the external provider')
+  assertMatchesFullScan(settled, 'mid-window settlement')
+
+  // A window starting mid-turn ignores provider evidence until older history supplies the turn start.
+  const paged = createDshLikeEventSource([at(201, 'request/context', { provider: toCliProviderId('codex') })])
+  assert.equal(readEventSourceTurnStates(paged.source).has(7), false)
+  paged.prepend([at(200, 'turn/start', { turn: 7 })])
+  assert.equal(readEventSourceTurnStates(paged.source).get(7), true, 'prepend must re-attribute existing evidence')
+  assertMatchesFullScan(paged, 'prepend')
+
+  paged.append(at(202, 'turn/end', { turn: 7 }), false)
+  paged.append(at(203, 'turn/start', { turn: 8 }), false)
+  assertMatchesFullScan(paged, 'skipped revision')
+  paged.append(at(204, 'request/context', { provider: 'deepseek-official' }))
+  assertMatchesFullScan(paged, 'append after rebuild')
+  paged.replace([at(300, 'turn/start', { turn: 1 })])
+  assertMatchesFullScan(paged, 'replace')
+})
+
+test('readEventSourceTurnStates keeps the open turn across appends exactly like a full scan', () => {
+  const feed = createDshLikeEventSource()
+  readEventSourceTurnStates(feed.source)
+  const appended = [
+    durable('turn/start', { turn: 1 }),
+    durable('request/header', { header: { config: { provider: 'deepseek-official' } } }),
+    durable('turn/end', { turn: 1 }),
+    durable('turn/start', { turn: 2 }),
+    durable('step/start', { turn: 2, step: 1 }),
+    liveChunk('attempt-a', 2),
+    durable('request/context', { provider: toCliProviderId('codex') }),
+    durable('turn/end', { turn: 2 }),
+    // No open turn: provider evidence must not attach to the closed turn.
+    durable('request/context', { provider: 'deepseek-official' }),
+    durable('turn/start', { turn: 3 }),
+  ]
+  for (const entry of appended) {
+    feed.append(entry)
+    assert.deepEqual([...readEventSourceTurnStates(feed.source)], [...indexTurnExternalStates([...feed.window]).turns])
+  }
+  assert.equal(feed.materialized, 1, 'only the initial build reads the window')
+})
+
+test('readEventSourceTurnStates falls back to the array-keyed cache on hosts without window revisions', () => {
+  const entries = [durable('turn/start', { turn: 1 }), durable('request/context', { provider: toCliProviderId('codex') })]
+  const source = { getSnapshot: () => ({ entries }), subscribe: () => () => undefined }
+  assert.equal(readEventSourceTurnStates(source).get(1), true)
+  assert.equal(readEventSourceTurnStates(source), indexTurnExternalStates(entries).turns)
+})
+
+test('context nodes subscribe to the event source only when their turn is known, and streaming does not copy history', (t) => {
+  replaceSessionAdapters([])
+  t.after(() => replaceSessionAdapters([]))
+
+  const slots = createMockSlots()
+  const NativeContextView = () => createElement('div', null, 'native')
+  slots.register({ name: 'conversation.chat.node', key: 'context', locale: 'chat' }, NativeContextView)
+  const feed = createDshLikeEventSource([
+    durable('turn/start', { turn: 1 }),
+    durable('request/context', { provider: toCliProviderId('codex') }),
+  ])
+  const dispose = registerExternalContextInjectionFilter({
+    slots,
+    sessions: { binding: (id: string) => id === 'streaming-session' ? { eventSource: feed.source } : undefined },
+  } as never)
+  t.after(dispose)
+
+  const winner = slots.resolveWinner('conversation.chat.node', 'context')!
+  const injected = (winner.inject as (id: string) => Record<string, unknown>)('streaming-session')
+  const mountGuarded = (node: unknown) => {
+    const outer = createHookRenderer(winner.component as (props: Record<string, unknown>) => any, { ...injected, node })
+    t.after(() => outer.dispose())
+    const element = outer.render()
+    const inner = createHookRenderer(element.type as (props: Record<string, unknown>) => any, element.props as Record<string, unknown>, { checkHookOrder: true })
+    t.after(() => inner.dispose())
+    return inner
+  }
+
+  const unresolved = mountGuarded(contextNode('runtime-context'))
+  assert.equal(unresolved.render()?.type, NativeContextView)
+  assert.equal(feed.listenerCount, 0, 'a node without a turn has no history evidence to watch')
+
+  const guarded = [1, 1, 1].map(() => mountGuarded(contextNode('runtime-context', 1)))
+  for (const view of guarded) assert.equal(view.render(), null)
+  assert.equal(feed.listenerCount, 3)
+  const copiesBeforeStreaming = feed.materialized
+
+  // React reads every subscriber's snapshot synchronously on each publish; the
+  // fixture only marks the view dirty, so read once per chunk to match.
+  for (let index = 0; index < 200; index += 1) {
+    feed.append(liveChunk('attempt-1', 1))
+    assert.equal(guarded[0]!.render(), null)
+  }
+  for (const view of guarded) assert.equal(view.render(), null)
+  assert.equal(feed.materialized, copiesBeforeStreaming, 'streamed chunks never copy the event window')
 })
 
 test('registerExternalContextInjectionFilter degrades safely when slots are unavailable', () => {

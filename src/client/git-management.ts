@@ -41,6 +41,9 @@ export const GIT_PROVIDER_ID = 'codingns4dsh/git'
 export const GIT_KIND = 'git'
 const INITIAL_HISTORY_LIMIT = 50
 const HISTORY_PAGE_SIZE = 100
+const GIT_POLL_INTERVAL_MS = 5_000
+/** DSH 右栏展开动画为 0.3s（`--ds-transition-duration-slow`），留一点余量。 */
+const GIT_RESUME_REFRESH_DELAY_MS = 400
 /** 兼容早期调用方使用的面板标识；实际注册已迁移到右侧 Sidebar。 */
 export const GIT_PANEL_ID = GIT_PROVIDER_ID
 
@@ -204,6 +207,10 @@ function GitPanel(props: GitTabProps): ReactElement {
   const settingsSnapshot = useSyncExternalStore(settingsStore.subscribe, settingsStore.read, settingsStore.read)
   const generationEnabled = settingsSnapshot?.value?.gitManagement?.commitMessageEnabled !== false
   const tabInfo = props.useTabInfo()
+  // 旧宿主没有 `visible`，按可见处理；不可见时只停自动轮询，重新可见时立即刷新。
+  const tabVisible = (tabInfo.tab as { readonly visible?: boolean }).visible !== false
+  const tabVisibleRef = useRef(tabVisible)
+  tabVisibleRef.current = tabVisible
   // 聚合摘要晚到时重新解析归属；普通状态更新不应清空已经展开的 Git 视图。
   const projectedWorkspaceId = useGitWorkspaceSnapshot(props.uiContext, sessionId)
   const [workspaceId, setWorkspaceId] = useState<string | undefined>()
@@ -231,7 +238,7 @@ function GitPanel(props: GitTabProps): ReactElement {
   // 轮询任务在 Effect 闭包里运行，通过 ref 读取最新的会话目录和手动选择。
   const selectionRef = useRef({ follow, manual: manualWorktree })
   selectionRef.current = { follow, manual: manualWorktree }
-  const pollRef = useRef<{ refresh(options?: { readonly afterPending?: boolean }): Promise<void> } | null>(null)
+  const pollRef = useRef<ReturnType<typeof startSerialPolling> | null>(null)
   const [historyScope, setHistoryScope] = useState<GitHistoryScope>('all')
   const [historyTotalCount, setHistoryTotalCount] = useState(0)
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
@@ -350,12 +357,26 @@ function GitPanel(props: GitTabProps): ReactElement {
       rememberGitWorkspaceSession(sessionId, resolvedWorkspaceId)
       writeGitWorkspaceOpen(resolvedWorkspaceId, true)
       setWorkspaceId(resolvedWorkspaceId)
-      const poll = startSerialPolling((signal) => load(resolvedWorkspaceId, signal), 5_000)
+      const poll = startSerialPolling((signal) => load(resolvedWorkspaceId, signal), GIT_POLL_INTERVAL_MS, {
+        getIntervalMs: () => tabVisibleRef.current ? GIT_POLL_INTERVAL_MS : 0,
+      })
       pollRef.current = poll
       cleanupTimer = () => { pollRef.current = null; poll.dispose() }
     }).catch((error: unknown) => { if (!disposed) notify('error', error instanceof Error ? error.message : String(error)) })
     return () => { disposed = true; historyRequest.current++; cleanupTimer?.() }
   }, [props.remote, props.rpc, props.uiContext, sessionId, historyScope, projectedWorkspaceId])
+
+  const wasVisible = useRef(tabVisible)
+  useEffect(() => {
+    const shown = tabVisible && !wasVisible.current
+    wasVisible.current = tabVisible
+    // 隐藏前排定的一轮会在快速重新展开时落进动画，必须随隐藏一起取消。
+    if (!tabVisible) pollRef.current?.cancelScheduled()
+    if (!shown) return
+    // 展开右栏时宿主有一段列宽动画；等它结束再刷新，避免 RPC 返回后的渲染挤进动画帧。
+    const timer = globalThis.setTimeout(() => { void pollRef.current?.refresh() }, GIT_RESUME_REFRESH_DELAY_MS)
+    return () => globalThis.clearTimeout(timer)
+  }, [tabVisible])
 
   useEffect(() => {
     const close = (): void => {

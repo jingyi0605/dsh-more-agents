@@ -6,7 +6,7 @@ export function startSerialPolling(
   task: (signal: AbortSignal) => Promise<boolean | void>,
   intervalMs: number,
   options: { readonly document?: Document; readonly timeoutMs?: number; readonly maxDelayMs?: number; readonly getIntervalMs?: () => number } = {},
-): { refresh(options?: { readonly afterPending?: boolean }): Promise<void>; dispose(): void } {
+): { refresh(options?: { readonly afterPending?: boolean }): Promise<void>; cancelScheduled(): void; dispose(): void } {
   const dom = options.document ?? (typeof document === 'undefined' ? undefined : document)
   const lifetime = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -45,6 +45,8 @@ export function startSerialPolling(
   visible()
   return {
     refresh,
+    /** 取消已排定的下一轮；在途请求结束后仍按 `getIntervalMs` 决定是否续排。 */
+    cancelScheduled() { clearTimeout(timer); timer = undefined },
     dispose() { lifetime.abort(); clearTimeout(timer); dom?.removeEventListener('visibilitychange', visible) },
   }
 }

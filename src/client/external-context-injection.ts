@@ -21,8 +21,15 @@ const HIDDEN_EXTERNAL_CONTEXT_KINDS = new Set([
   'time-context',
 ])
 
+/** DSH event window; `revision` and `change` exist on current hosts and allow incremental indexing. */
+interface EventWindowLike {
+  readonly entries?: readonly unknown[]
+  readonly revision?: unknown
+  readonly change?: unknown
+}
+
 interface EventSourceLike {
-  getSnapshot(): { readonly entries?: readonly unknown[] }
+  getSnapshot(): EventWindowLike
   subscribe(listener: () => void): () => void
 }
 
@@ -48,6 +55,20 @@ const EMPTY_TURN_INDEX: TurnProviderIndex = {
 }
 
 const turnIndexCache = new WeakMap<readonly unknown[], TurnProviderIndex>()
+
+/** Left-fold state of the turn scan; appending entries continues from the saved state. */
+interface TurnScanState {
+  currentTurn: number | undefined
+  readonly turns: Map<number, boolean>
+}
+
+/** Per-source index kept in step with the event window revision. */
+interface SourceTurnIndex extends TurnScanState {
+  snapshot: EventWindowLike
+  revision: number
+}
+
+const sourceTurnIndexes = new WeakMap<EventSourceLike, SourceTurnIndex>()
 
 /** Return whether a chat `context` node represents one of DSH's 4 boilerplate injections. */
 export function isHiddenExternalContextNode(node: unknown): boolean {
@@ -79,9 +100,51 @@ export function indexTurnExternalStates(entries: readonly unknown[] | undefined)
   const cached = turnIndexCache.get(entries)
   if (cached !== undefined) return cached
 
-  const turns = new Map<number, boolean>()
-  let currentTurn: number | undefined
+  const state: TurnScanState = { currentTurn: undefined, turns: new Map() }
+  scanTurnEntries(entries, state)
+  const index: TurnProviderIndex = { turns: state.turns }
+  turnIndexCache.set(entries, index)
+  return index
+}
 
+/**
+ * Resolve per-turn external status from a live event source.
+ *
+ * Every streamed chunk is a new DSH snapshot whose `entries` getter copies the whole
+ * window. Appends are folded into the saved index from `change.entries` so that
+ * streaming never materializes or rescans the history; other changes, or a skipped
+ * revision, rebuild from `entries` once.
+ */
+export function readEventSourceTurnStates(source: EventSourceLike): ReadonlyMap<number, boolean> {
+  const snapshot = source.getSnapshot()
+  const revision = snapshot.revision
+  // Hosts without window revisions keep the array-keyed cache.
+  if (typeof revision !== 'number') return indexTurnExternalStates(snapshot.entries).turns
+
+  const previous = sourceTurnIndexes.get(source)
+  if (previous?.snapshot === snapshot) return previous.turns
+  if (previous !== undefined && revision === previous.revision + 1) {
+    const change = asRecord(snapshot.change)
+    // Settlement without a durable entry only drops live chunks, which the scan ignores.
+    const appended = change?.kind === 'append' && Array.isArray(change.entries)
+      ? change.entries as readonly unknown[]
+      : change?.kind === 'settle-assistant' && change.entry === undefined ? [] : undefined
+    if (appended !== undefined) {
+      scanTurnEntries(appended, previous)
+      previous.snapshot = snapshot
+      previous.revision = revision
+      return previous.turns
+    }
+  }
+
+  const next: SourceTurnIndex = { snapshot, revision, currentTurn: undefined, turns: new Map() }
+  scanTurnEntries(snapshot.entries ?? [], next)
+  sourceTurnIndexes.set(source, next)
+  return next.turns
+}
+
+function scanTurnEntries(entries: readonly unknown[], state: TurnScanState): void {
+  const turns = state.turns
   for (const rawEntry of entries) {
     const event = readEntryEvent(rawEntry)
     if (event === undefined) continue
@@ -90,40 +153,40 @@ export function indexTurnExternalStates(entries: readonly unknown[] | undefined)
 
     if (type === 'turn/start') {
       const turn = readTurnNumber(data?.turn)
-      if (turn !== undefined) currentTurn = turn
+      if (turn !== undefined) state.currentTurn = turn
       continue
     }
 
     if (type === 'step/start') {
       const turn = readTurnNumber(data?.turn)
-      if (turn !== undefined) currentTurn = turn
+      if (turn !== undefined) state.currentTurn = turn
       continue
     }
 
     if (type === 'turn/end') {
-      const turn = readTurnNumber(data?.turn) ?? currentTurn
-      if (turn !== undefined && currentTurn === turn) currentTurn = undefined
+      const turn = readTurnNumber(data?.turn) ?? state.currentTurn
+      if (turn !== undefined && state.currentTurn === turn) state.currentTurn = undefined
       continue
     }
 
     if (type === 'request/header') {
-      if (currentTurn === undefined) continue
+      if (state.currentTurn === undefined) continue
       const header = asRecord(data?.header)
       const config = asRecord(header?.config)
       const external = isExternalProviderValue(config?.provider)
-      if (external !== undefined) turns.set(currentTurn, external)
+      if (external !== undefined) turns.set(state.currentTurn, external)
       continue
     }
 
     if (type === 'request/context') {
-      if (currentTurn === undefined) continue
+      if (state.currentTurn === undefined) continue
       const external = isExternalProviderValue(data?.provider)
-      if (external !== undefined) turns.set(currentTurn, external)
+      if (external !== undefined) turns.set(state.currentTurn, external)
       continue
     }
 
     if (type === 'assistant/message') {
-      const turn = readTurnNumber(data?.turn) ?? currentTurn
+      const turn = readTurnNumber(data?.turn) ?? state.currentTurn
       if (turn === undefined) continue
       const message = asRecord(data?.message)
       const source = asRecord(message?.source)
@@ -132,10 +195,6 @@ export function indexTurnExternalStates(entries: readonly unknown[] | undefined)
       continue
     }
   }
-
-  const index: TurnProviderIndex = { turns }
-  turnIndexCache.set(entries, index)
-  return index
 }
 
 /**
@@ -208,15 +267,15 @@ export function registerExternalContextInjectionFilter(services: CodingNsClientS
         const turn = readContextNodeTurn(props.node)
         const eventSource = sessionId === '' ? undefined : readEventSource(services, sessionId)
 
+        // Nodes without a turn never use history evidence, so they need no event subscription.
+        const source = turn === undefined ? undefined : eventSource
         const subscribeEventSource = useCallback(
-          (onStoreChange: () => void) => eventSource === undefined ? () => undefined : eventSource.subscribe(onStoreChange),
-          [eventSource],
+          (onStoreChange: () => void) => source === undefined ? () => undefined : source.subscribe(onStoreChange),
+          [source],
         )
-        const turnExternal = useSyncExternalStore(
-          subscribeEventSource,
-          () => resolveTurnExternalFromEntries(eventSource?.getSnapshot().entries, turn),
-          () => resolveTurnExternalFromEntries(eventSource?.getSnapshot().entries, turn),
-        )
+        const readTurnExternal = (): boolean | undefined =>
+          source === undefined || turn === undefined ? undefined : readEventSourceTurnStates(source).get(turn)
+        const turnExternal = useSyncExternalStore(subscribeEventSource, readTurnExternal, readTurnExternal)
         const liveProvider = typeof props.useSession === 'function'
           ? props.useSession(selectModelSelectionProvider)
           : undefined
