@@ -19,6 +19,7 @@ import { workspaceMcpFeature } from './workspace-mcp.js'
 import { credentialsFeature } from './credentials.js'
 import { cloudComputerFeature } from './cloud-computer.js'
 import { agentRolesFeature } from './agent-roles.js'
+import { temporarySessionsFeature } from './temporary-sessions.js'
 import type { CodingNsClientFeatureModule, CodingNsClientServices } from './types.js'
 
 /** Client 侧功能模块清单：新增模块在这里登记一行，不需要改动设置页和入口。 */
@@ -33,6 +34,7 @@ export const CLIENT_FEATURES: readonly CodingNsClientFeatureModule[] = [
   magpieManagementFeature,
   agentRolesFeature,
   workspaceSessionEnhancementFeature,
+  temporarySessionsFeature,
   mobileAccessFeature,
   terminalEnhancementFeature,
   debugFeature,
@@ -76,6 +78,7 @@ export { agentRolesFeature } from './agent-roles.js'
 export { magpieManagementFeature } from './magpie-management.js'
 export { subagentCollapsedLineageFeature } from './subagent-collapsed-lineage.js'
 export { sessionTranslationFeature } from './session-translation.js'
+export { temporarySessionsFeature } from './temporary-sessions.js'
 export { createPeerHostPageTransport, installPeerHostConnectionRouting } from './peer-host.js'
 export { startBrowserRelayConnection } from './reverse-proxy.js'
 export { LanAccessPanel } from './lan-access-panel.js'
