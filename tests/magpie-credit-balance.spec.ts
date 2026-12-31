@@ -65,11 +65,13 @@ function textOf(node: unknown): string {
 }
 
 /** 构造会话级 Magpie 快照响应，配额的账号来自 `accounts`。 */
-function magpieSlotRpc(accounts: (includeRoute: boolean) => unknown, routeAccount: string | null) {
+function magpieSlotRpc(accounts: (includeRoute: boolean) => unknown, routeAccount: string | null, provider = 'workbuddy', quotaProvider?: string) {
+  const modelId = quotaProvider ? quotaProvider + '/gpt-6.3-astra' : 'auto/deepseek-v4.1-flash'
+  const agent = quotaProvider ? 'codex' : 'claude'
   return {
     call: async (_channel: string, method: string, payload: unknown) => {
       if (method.endsWith('/session/get')) {
-        return { ok: true, value: { adapterId: 'claude-code', modelId: 'auto/deepseek-v4.1-flash', providerSessionId: 'provider-session' } }
+        return { ok: true, value: { adapterId: quotaProvider ? 'codex' : 'claude-code', modelId, providerSessionId: 'provider-session' } }
       }
       assert.ok(method.endsWith('/subscription'))
       const includeRoute = (payload as { includeRoute?: boolean }).includeRoute === true
@@ -78,17 +80,17 @@ function magpieSlotRpc(accounts: (includeRoute: boolean) => unknown, routeAccoun
         value: {
           providerUsage: null,
           magpie: {
-            agent: 'claude', modelId: 'auto/deepseek-v4.1-flash', capturedAt: new Date().toISOString(), usageStatus: 'available',
+            agent, modelId, quotaProvider, capturedAt: new Date().toISOString(), usageStatus: 'available',
             aggregate: { calls: 1, errors: 0, inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.001 },
             sessionId: 'provider-session',
-            session: { id: 'provider-session', agent: 'claude', calls: 1, errors: 0, inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.001 },
+            session: { id: 'provider-session', agent, calls: 1, errors: 0, inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.001 },
             routeStatus: includeRoute ? 'available' : 'not-requested',
             route: includeRoute ? {
-              asked: 'auto/deepseek-v4.1-flash', group: null, rule: null, model: 'workbuddy/deepseek-v4.1-flash', effort: null,
+              asked: 'auto/deepseek-v4.1-flash', group: null, rule: null, model: provider + '/deepseek-v4.1-flash', effort: null,
               tries: [], done: true, status: '200', served: 'deepseek-v4.1-flash', providerAccount: routeAccount,
             } : null,
-            upstreamProvider: includeRoute ? 'workbuddy' : null,
-            upstreamProviders: includeRoute ? ['workbuddy'] : [],
+            upstreamProvider: includeRoute ? provider : null,
+            upstreamProviders: includeRoute ? [provider] : [],
             quotaStatus: includeRoute ? 'available' : 'provider-unavailable',
             quotas: includeRoute ? accounts(true) : accounts(false),
           },
@@ -227,7 +229,7 @@ test('有额度窗口时入口显示百分比环，金额余额留在弹层里',
     balance: '$74.40', readAt: null, active: true,
     windows: [{ name: 'Credits', usedPercent: 20, remainingPercent: 80, resetsAt: null, display: null, amount: null, limit: null, unit: null, holdsWhy: null, startsAt: null, runsOut: null, runsOutAt: null }],
   }]
-  const view = mount(magpieSlotRpc(() => balanceQuotas, 'Codex-AiCode'))
+  const view = mount(magpieSlotRpc(() => balanceQuotas, 'Codex-AiCode', 'newapi'))
   const trigger = await waitForTrigger(view)
   const markup = JSON.stringify(trigger.props?.children)
   assert.match(markup, /conic-gradient/u, 'the remaining percentage keeps the ring')
@@ -241,8 +243,15 @@ test('Kiro 月度积分耗尽后入口显示同账号剩余赠送积分比例', 
     creditWindow({ usedPercent: 100, remainingPercent: 0, amount: 1000, limit: 1000, unit: 'credits' }),
     creditWindow({ name: 'Kiro re:Invent bonus credits', usedPercent: 6.8349, remainingPercent: 93.1651, amount: 683.49, limit: 10000, unit: 'credits' }),
   ] })
-  const trigger = await waitForTrigger(mount(magpieSlotRpc(() => [account], null)))
+  const trigger = await waitForTrigger(mount(magpieSlotRpc(() => [account], null, 'kiro')))
   assert.match(textOf(trigger.props?.children), /93\s*%/u)
+})
+
+test('wz 没有额度时入口不借用历史 Kiro 账号的 22%', async t => {
+  const { mount } = registerSlot(t)
+  const kiro = quota({ provider: 'kiro', active: true, windows: [creditWindow({ remainingPercent: 22 })] })
+  const trigger = await waitForTrigger(mount(magpieSlotRpc(include => include ? [kiro] : [], null, 'kiro', 'wz')))
+  assert.match(textOf(trigger.props?.children), /Magpie/u)
 })
 
 test('只有积分额度时入口显示剩余积分而不是 0% 空环', async (t) => {
