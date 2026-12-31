@@ -39,6 +39,7 @@ export function deriveChildNativeApprovalMode(
   }
   if (parentPermission.sandboxMode === 'danger-full-access' && parentPermission.approvalPolicy === 'ask') {
     if (supported.includes('full-access-confirm')) return 'full-access-confirm'
+    if (childAdapterId === 'antigravity' && supported.includes('full-access')) return 'full-access'
     return supported.includes('manual') ? 'manual' : undefined
   }
   if (parentPermission.sandboxMode === 'read-only' || parentPermission.nativeApprovalMode === 'read-only') {
