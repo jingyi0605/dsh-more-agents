@@ -1,4 +1,4 @@
-import { createElement as h, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 
 export const TEMPORARY_SESSION_RESOURCE_PREFIX = 'dsh-resource://codingns-temp-session/session/'
 export const TEMPORARY_SESSION_TAB_KIND = 'codingns-temporary-session'
@@ -282,7 +282,7 @@ export function createSidebarRightSessionPaneAdapter(context: unknown): DshSideb
 
     disposers.push(slots.inject(TEMPORARY_SESSION_CONVERSATION_SLOT, () => slots.register({
       name: TEMPORARY_SESSION_CONVERSATION_SLOT,
-    }, (props) => h(EmbeddedTemporarySessionConversation, props))))
+    }, EmbeddedTemporarySessionConversation)))
 
     disposers.push(slots.inject('sidebar.right.pane.tab.title', () => slots.register({
       name: 'sidebar.right.pane.tab.title',
