@@ -1559,6 +1559,29 @@ test('Magpie 的持久请求记录补足过期路由，并只关联此会话用�
   assert.deepEqual(result?.quotas.filter((quota) => quota.active).map((quota) => quota.user), ['Account B', 'AI account'])
 })
 
+test('Codex 切换到 wz 后保留 Kiro 路由历史并读取 wz 额度', async () => {
+  const sessionId = 'codex-switch'
+  const service = createWebUsageService({
+    fetch: (async url => {
+      const path = new URL(String(url)).pathname
+      if (path.endsWith('/quotas')) return Response.json({ data: [
+        { provider: 'kiro', name: 'Kiro', windows: [{ name: 'Credits', remaining: 22 }] },
+        { provider: 'wz', name: 'wz', windows: [{ name: 'Weekly', remaining: 85 }] },
+      ] })
+      if (path.endsWith('/usage/requests')) return Response.json({ rows: [{
+        route_id: 101, t: '2026-11-29T10:00:00Z', agent: 'codex', native_session: sessionId,
+        provider: 'kiro', req: 'kiro/claude-haiku-5.5', served: 'claude-haiku-5.5', status: 200,
+      }] })
+      return Response.json(usageReply([{ agent: 'codex', id: sessionId, input: 8, output: 2 }]))
+    }) as typeof fetch,
+  })
+  const result = await service.read({ adapterId: 'codex', modelId: 'wz/gpt-6.3-astra', providerSessionId: sessionId }, undefined, true)
+  assert.equal(result?.route?.routeId, 101)
+  assert.equal(result?.quotaProvider, 'wz')
+  assert.equal(result?.upstreamProvider, 'kiro')
+  assert.deepEqual(result?.quotas.map(quota => quota.provider), ['wz', 'kiro'])
+})
+
 test('multi-account Codex recovers exact gateway routes from a log-filled session search', async () => {
   const sessionId = 'codex-session'
   const route = {

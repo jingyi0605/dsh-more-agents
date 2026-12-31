@@ -609,7 +609,7 @@ test('有额度窗口时入口显示百分比环，金额余额留在弹层里',
     balance: '$74.40', readAt: null, active: true,
     windows: [{ name: 'Credits', usedPercent: 20, remainingPercent: 80, resetsAt: null, display: null, amount: null, limit: null, unit: null, holdsWhy: null, startsAt: null, runsOut: null, runsOutAt: null }],
   }]
-  const view = mount(magpieSlotRpc(() => balanceQuotas, 'Codex-AiCode'))
+  const view = mount(magpieSlotRpc(() => balanceQuotas, 'Codex-AiCode', undefined, 'newapi'))
   const trigger = await waitForTrigger(view)
   const markup = JSON.stringify(trigger.props?.children)
   assert.match(markup, /conic-gradient/u, 'the remaining percentage keeps the ring')
@@ -624,7 +624,7 @@ test('Codex quota trigger derives the ring from used percentage even before rout
     balance: '69643.12 credits', readAt: null,
     windows: [{ name: '5 hours', usedPercent: 10, remainingPercent: null, resetsAt: null, display: null, amount: null, limit: null, unit: null, holdsWhy: null, startsAt: null, runsOut: null, runsOutAt: null }],
   }]
-  const view = mount(magpieSlotRpc(() => codexQuotas, 'codex@example.com'))
+  const view = mount(magpieSlotRpc(() => codexQuotas, 'codex@example.com', undefined, 'codex'))
   const trigger = await waitForTrigger(view)
   const markup = JSON.stringify(trigger.props?.children)
   assert.match(markup, /conic-gradient/u, 'a detected Codex quota should keep the circular readout')

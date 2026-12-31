@@ -809,15 +809,18 @@ export class MagpieUsageService {
       ? routeProviders
       : [selectedProvider].filter((provider): provider is string => provider !== null)
     const upstreamProvider = upstreamProviders[0] ?? null
+    // A Codex session can still end with the previous model's request after a switch.
+    const quotaProvider = agent === 'codex' && sessionUsageWithCache !== null ? selectedProvider : null
+    const quotaProviders = quotaProvider === null ? upstreamProviders : [...new Set([quotaProvider, ...upstreamProviders])]
     const sessionQuotas = allQuotas === null
       ? []
-      : filterSessionQuotas(allQuotas, upstreamProviders, routeHistory)
+      : filterSessionQuotas(allQuotas, quotaProviders, routeHistory)
     const matchingQuotas = markSessionAccounts(sessionQuotas, routeHistory)
     const quotas = allQuotas === null ? [] : await this.attachQuotaLogos(matchingQuotas, signal)
     // 同厂商的其它账号单独下发：客户端分组展示，但绝不参与本会话余量。
     const siblingQuotas = allQuotas === null
       ? []
-      : await this.attachQuotaLogos(markSessionAccounts(otherProviderAccounts(allQuotas, upstreamProviders, sessionQuotas), []), signal)
+      : await this.attachQuotaLogos(markSessionAccounts(otherProviderAccounts(allQuotas, quotaProviders, sessionQuotas), []), signal)
 
     return {
       agent,
@@ -832,6 +835,7 @@ export class MagpieUsageService {
       routeStatus,
       route,
       upstreamProvider,
+      ...(quotaProvider === null ? {} : { quotaProvider }),
       upstreamProviders,
       quotaStatus: allQuotas === null ? 'unavailable' : upstreamProviders.length === 0 ? 'provider-unavailable' : 'available',
       quotas,

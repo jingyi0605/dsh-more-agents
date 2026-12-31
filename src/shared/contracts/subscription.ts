@@ -292,6 +292,8 @@ export interface MagpieUsageSnapshot {
   readonly route: MagpieRouteUsage | null
   /** Provider identified from the exact route, or from a direct provider/model selection. */
   readonly upstreamProvider: string | null
+  /** Explicit model selection for the quota badge when the latest route belongs to another provider. */
+  readonly quotaProvider?: string
   /** Every upstream provider observed in this session's request records. */
   readonly upstreamProviders?: readonly string[]
   readonly quotaStatus: MagpieQuotaStatus
