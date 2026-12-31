@@ -794,6 +794,35 @@ function acpUpdateToolCallId(message: JsonRpcMessage): string | undefined {
   return firstToolText(update.toolCallId, update.tool_call_id)
 }
 
+function isAcpUserRole(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'user'
+}
+
+function hasExplicitUserRole(update: Record<string, unknown>, content: Record<string, unknown> | undefined): boolean {
+  const nestedMessage = isRecord(update.message) ? update.message : undefined
+  return isAcpUserRole(update.role) || isAcpUserRole(content?.role) || isAcpUserRole(nestedMessage?.role)
+}
+
+function isAcpUserMessageUpdate(
+  update: Record<string, unknown>,
+  content: Record<string, unknown> | undefined,
+  type: string,
+): boolean {
+  if (type.includes('user') && type.includes('message')) return true
+  if (type.includes('tool') || type.includes('command')) return false
+  const isMessageLike = type === ''
+    || type === 'session/update'
+    || type === 'message'
+    || type === 'text'
+    || type.includes('agent_message')
+    || type.includes('message_chunk')
+    || type.includes('text_delta')
+    || type.includes('think')
+    || type.includes('thought')
+    || type.includes('reason')
+  return isMessageLike && hasExplicitUserRole(update, content)
+}
+
 function acpMessageToChunk(
   message: JsonRpcMessage,
   cancelled: boolean,
@@ -823,6 +852,9 @@ function acpMessageToChunk(
       ...(permission.detail === undefined ? {} : { detail: permission.detail }),
     }
   }
+  // ACP 可能回放或回显用户消息（如 user_message_chunk、user_message 或显式 role: 'user' 的消息块）；
+  // 它们既不是助手正文，也不应被提取成助手思考。
+  if (isAcpUserMessageUpdate(update, content, type)) return null
   const reasoning = reasoningText(update)
   if (reasoning !== null) return { type: 'reasoning-delta', text: reasoning, ...withMessageId }
   if (type.includes('thought') || type.includes('reason')) return text === null ? null : { type: 'reasoning-delta', text, ...withMessageId }
