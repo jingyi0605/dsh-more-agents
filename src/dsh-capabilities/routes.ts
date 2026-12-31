@@ -10,6 +10,15 @@ import {
   createSessionPanelActivitiesAdapter,
   supportsSessionPanelActivities,
 } from './client/session-panel-activities-adapter.js'
+import {
+  createTemporarySessionDraftAdapter,
+  supportsTemporarySessionQuote,
+} from './client/temporary-session-draft-adapter.js'
+import {
+  createSidebarRightSessionPaneAdapter,
+  supportsConversationInputDock,
+  supportsSidebarRightSessionPane,
+} from './client/sidebar-right-session-pane-adapter.js'
 import { createSessionModelSelectionAdapter, supportsSessionModelSelection } from './host/session-model-selection-adapter.js'
 import { createSessionCompactionAdapter, supportsSessionCompaction } from './host/session-compaction-adapter.js'
 import { createExternalCompactionPressureAdapter, supportsExternalCompactionPressure } from './host/external-compaction-pressure-adapter.js'
@@ -138,6 +147,12 @@ export function createDshCapabilityRegistry(
       create: ctx => createUserTextBridge({ slots: read(ctx, 'slots'), uiConversation: read(ctx, 'uiConversation') }) })
     add({ id: 'session-panel-activities-030', capability: 'session.panel-activities', supportedDsh: '>=0.3.0-alpha.1', runtime, priority: 20, status: 'supported', introducedIn: '0.3.0-alpha.1',
       detect: supportsSessionPanelActivities, create: ctx => createSessionPanelActivitiesAdapter(ctx) })
+    add({ id: 'conversation-input-quote-030', capability: 'conversation.input.quote', supportedDsh: range020, runtime, priority: 20, status: 'supported', introducedIn: '0.3.0-rc.1',
+      detect: supportsTemporarySessionQuote, create: ctx => createTemporarySessionDraftAdapter(ctx) })
+    add({ id: 'conversation-input-dock-030', capability: 'conversation.input.dock', supportedDsh: range020, runtime, priority: 20, status: 'supported', introducedIn: '0.3.0-rc.1',
+      detect: supportsConversationInputDock, create: ctx => read(ctx, 'slots') })
+    add({ id: 'sidebar-right-session-pane-030', capability: 'sidebar.right.session-pane', supportedDsh: range020, runtime, priority: 20, status: 'supported', introducedIn: '0.3.0-rc.1',
+      detect: supportsSidebarRightSessionPane, create: ctx => createSidebarRightSessionPaneAdapter(ctx) })
     add({ id: 'interaction-presentation-021', capability: 'conversation.interaction-translation', supportedDsh: range020, runtime, priority: 10,
       status: 'supported', introducedIn: '0.2.0-rc.2', detect: ctx => supportsInteractionPresentation({ slots: read(ctx, 'slots') }), create: createInteractionPresentationBridge })
     addDsh020ClientRoutes(add, range020, facts)
