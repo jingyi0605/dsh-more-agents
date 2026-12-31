@@ -87,8 +87,17 @@ test('deriveChildNativeApprovalMode and deriveDshPermissionPreset preserve full 
   const fullConfirm = { sandboxMode: 'danger-full-access', approvalPolicy: 'ask', nativeApprovalMode: 'full-access-confirm' } as const
   assert.equal(deriveChildNativeApprovalMode('codex', fullConfirm), 'full-access-confirm')
   assert.equal(deriveChildNativeApprovalMode('claude-code', fullConfirm), 'full-access-confirm')
-  assert.equal(deriveChildNativeApprovalMode('antigravity', fullConfirm), 'manual')
+  assert.equal(deriveChildNativeApprovalMode('antigravity', fullConfirm), 'full-access')
+  assert.equal(deriveChildNativeApprovalMode('zcode', fullConfirm), 'manual')
+  assert.equal(deriveChildNativeApprovalMode('dsh', fullConfirm), undefined)
   assert.equal(deriveDshPermissionPreset(fullConfirm), undefined)
+
+  const dshFullConfirm = { sandboxMode: 'danger-full-access', approvalPolicy: 'ask' } as const
+  assert.equal(deriveChildNativeApprovalMode('antigravity', dshFullConfirm), 'full-access')
+  assert.equal(deriveChildNativeApprovalMode('codex', dshFullConfirm), 'full-access-confirm')
+  assert.equal(deriveChildNativeApprovalMode('claude-code', dshFullConfirm), 'full-access-confirm')
+  assert.equal(deriveChildNativeApprovalMode('zcode', dshFullConfirm), 'manual')
+  assert.equal(deriveDshPermissionPreset(dshFullConfirm), undefined)
 
   const readOnly = { sandboxMode: 'read-only', approvalPolicy: 'ask' } as const
   assert.equal(deriveChildNativeApprovalMode('antigravity', readOnly), 'read-only')
@@ -100,6 +109,14 @@ test('deriveChildNativeApprovalMode and deriveDshPermissionPreset preserve full 
   assert.equal(deriveChildNativeApprovalMode('zcode', autoReview), 'auto-review')
   assert.equal(deriveChildNativeApprovalMode('antigravity', autoReview), 'manual')
 
+  assert.deepEqual(
+    resolveNativeApprovalPermission({ adapterId: 'antigravity', origin: 'subagent' }, fullConfirm),
+    { sandboxMode: 'danger-full-access', approvalPolicy: 'never', nativeApprovalMode: 'full-access' },
+  )
+  assert.deepEqual(
+    resolveNativeApprovalPermission({ adapterId: 'antigravity' }, fullConfirm),
+    { approvalPolicy: 'ask', nativeApprovalMode: 'manual' },
+  )
   assert.deepEqual(
     resolveNativeApprovalPermission({ adapterId: 'antigravity', origin: 'subagent' }, fullAccess),
     { sandboxMode: 'danger-full-access', approvalPolicy: 'never', nativeApprovalMode: 'full-access' },
@@ -186,7 +203,112 @@ test('prepareContinuable inherits parent full-access from both DSH preset and ex
       parent: { id: 'agent-parent-confirm', session: parentConfirmSession },
       signal,
     })
-    assert.equal(registry.getSession('child-agy-from-confirm').nativeApprovalMode, 'manual')
+    assert.equal(registry.getSession('child-agy-from-confirm').nativeApprovalMode, 'full-access')
+
+    await providers.get('codingns-external-zcode').prepareContinuable({
+      sessionId: 'child-zcode-from-confirm',
+      parent: { id: 'agent-parent-confirm', session: parentConfirmSession },
+      signal,
+    })
+    assert.equal(registry.getSession('child-zcode-from-confirm').nativeApprovalMode, 'manual')
+  } finally {
+    dispose()
+    setAdapterRegistry(undefined)
+    await registry.dispose()
+  }
+})
+
+test('subagent/start maps parent full-access-confirm to agy full-access without escalating DSH presets or other adapters', async () => {
+  const registry = new CodingNsCliAdapterRegistry(
+    [driver('antigravity'), driver('codex'), driver('zcode'), driver('claude-code')] as never,
+  )
+  setAdapterRegistry(registry)
+  const parentCodexConfirm = { header: { id: 'parent-codex-confirm' } }
+  const parentClaudeConfirm = { header: { id: 'parent-claude-confirm' } }
+  const parentDshConfirm = { header: { id: 'parent-dsh-confirm' } }
+  const freshChildSession = {
+    header: { id: 'child-agy-start-codex', origin: 'subagent', parentSession: 'parent-codex-confirm' },
+    snapshotEvents: () => [],
+  }
+  const listeners = new Map<string, Array<(...args: any[]) => void>>()
+  const fixture = createDshContextFixture({
+    agentsByKey: {
+      'parent-codex-confirm': { id: 'parent-codex-confirm', session: parentCodexConfirm },
+      'parent-claude-confirm': { id: 'parent-claude-confirm', session: parentClaudeConfirm },
+      'parent-dsh-confirm': { id: 'parent-dsh-confirm', session: parentDshConfirm },
+    },
+    presets: new Map([
+      [parentCodexConfirm, 'workspace-write'],
+      [parentClaudeConfirm, 'danger-full-access'],
+      [parentDshConfirm, 'custom'],
+      [freshChildSession, 'workspace-write'],
+    ]),
+    sandboxes: new Map([
+      [parentCodexConfirm, 'workspace-write'],
+      [parentClaudeConfirm, 'danger-full-access'],
+      [parentDshConfirm, 'danger-full-access'],
+      [freshChildSession, 'workspace-write'],
+    ]),
+    approvals: new Map([
+      [parentCodexConfirm, 'ask'],
+      [parentClaudeConfirm, 'never'],
+      [parentDshConfirm, 'ask'],
+      [freshChildSession, 'ask'],
+    ]),
+  })
+  const dshContext = {
+    get: fixture.dshContext.get,
+    on(name: string, listener: (...args: any[]) => void) {
+      const list = listeners.get(name) ?? []
+      list.push(listener)
+      listeners.set(name, list)
+      return () => {
+        const current = listeners.get(name)
+        if (!current) return
+        const idx = current.indexOf(listener)
+        if (idx >= 0) current.splice(idx, 1)
+      }
+    },
+  }
+  registry.setSession('parent-codex-confirm', { adapterId: 'codex', nativeApprovalMode: 'full-access-confirm' })
+  registry.setSession('parent-claude-confirm', { adapterId: 'claude-code', nativeApprovalMode: 'full-access-confirm' })
+
+  const dispose = registerNativeTeamSubagentProviders({
+    registerProvider() {
+      return () => undefined
+    },
+  }, { dshContext: dshContext as never })
+
+  try {
+    // agent/created runs before subagent/start on DSH >= 0.3.0; must not escalate DSH preset from ask to never.
+    assert.equal(syncChildDshPermissionPreset(fixture.dshContext, registry, freshChildSession, 'parent-codex-confirm'), false)
+    assert.equal(fixture.presets.get(freshChildSession), 'workspace-write')
+    assert.equal(fixture.approvals.get(freshChildSession), 'ask')
+
+    const emitStart = (info: { id: string; provider: string; parentSessionId: string; local: boolean }) => {
+      for (const listener of listeners.get('subagent/start') ?? []) listener(info)
+    }
+    emitStart({ id: 'child-agy-start-codex', provider: 'codingns-external-antigravity', parentSessionId: 'parent-codex-confirm', local: true })
+    emitStart({ id: 'child-agy-start-claude', provider: 'codingns-external-antigravity', parentSessionId: 'parent-claude-confirm', local: true })
+    emitStart({ id: 'child-agy-start-dsh', provider: 'codingns-external-antigravity', parentSessionId: 'parent-dsh-confirm', local: true })
+    emitStart({ id: 'child-codex-start-confirm', provider: 'codingns-external-codex', parentSessionId: 'parent-codex-confirm', local: true })
+    emitStart({ id: 'child-claude-start-confirm', provider: 'codingns-external-claude-code', parentSessionId: 'parent-codex-confirm', local: true })
+    emitStart({ id: 'child-zcode-start-confirm', provider: 'codingns-external-zcode', parentSessionId: 'parent-codex-confirm', local: true })
+
+    assert.equal(registry.getSession('child-agy-start-codex').nativeApprovalMode, 'full-access')
+    assert.deepEqual(
+      resolveEffectiveSessionPermission(fixture.dshContext, registry, 'child-agy-start-codex', freshChildSession),
+      { sandboxMode: 'danger-full-access', approvalPolicy: 'never', nativeApprovalMode: 'full-access' },
+    )
+    assert.equal(registry.getSession('child-agy-start-claude').nativeApprovalMode, 'full-access')
+    assert.equal(registry.getSession('child-agy-start-dsh').nativeApprovalMode, 'full-access')
+    assert.equal(registry.getSession('child-codex-start-confirm').nativeApprovalMode, 'full-access-confirm')
+    assert.equal(registry.getSession('child-claude-start-confirm').nativeApprovalMode, 'full-access-confirm')
+    assert.equal(registry.getSession('child-zcode-start-confirm').nativeApprovalMode, 'manual')
+    // Calling syncChildDshPermissionPreset after binding still leaves the DSH preset unescalated.
+    assert.equal(syncChildDshPermissionPreset(fixture.dshContext, registry, freshChildSession, 'parent-codex-confirm'), false)
+    assert.equal(fixture.presets.get(freshChildSession), 'workspace-write')
+    assert.equal(fixture.approvals.get(freshChildSession), 'ask')
   } finally {
     dispose()
     setAdapterRegistry(undefined)

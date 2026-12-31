@@ -2141,7 +2141,8 @@ function hasMultipleCodexQuotaAccounts(usage: MagpieUsageSnapshot): boolean {
 }
 
 function hasMultipleUpstreamQuotaAccounts(usage: MagpieUsageSnapshot): boolean {
-  if (usage.upstreamProvider !== null) return countProviderQuotaAccounts(usage, usage.upstreamProvider) > 1
+  const provider = usage.quotaProvider ?? usage.upstreamProvider
+  if (provider !== null) return countProviderQuotaAccounts(usage, provider) > 1
   const counts = new Map<string, number>()
   for (const quota of [...(usage.quotas ?? []), ...(usage.providerAccounts ?? [])]) {
     const next = (counts.get(quota.provider) ?? 0) + 1
@@ -2153,11 +2154,10 @@ function hasMultipleUpstreamQuotaAccounts(usage: MagpieUsageSnapshot): boolean {
 
 function selectMagpieTriggerQuotas(usage: MagpieUsageSnapshot): readonly MagpieQuota[] {
   const allQuotas = usage.quotas ?? []
-  const upstreamProvider = usage.upstreamProvider
-  const scoped = upstreamProvider !== null
+  const upstreamProvider = usage.quotaProvider ?? usage.upstreamProvider
+  const candidates = upstreamProvider !== null
     ? allQuotas.filter((quota) => quota.provider === upstreamProvider)
     : allQuotas
-  const candidates = scoped.length > 0 ? scoped : allQuotas
   const active = candidates.filter((quota) => quota.active === true)
   if (active.length > 0) return active
   if (hasMultipleUpstreamQuotaAccounts(usage)) return []
