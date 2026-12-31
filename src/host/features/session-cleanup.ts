@@ -90,6 +90,12 @@ export function createSessionCleanupFeature(
           } catch {
             // PeerHost module may be disabled.
           }
+          try {
+            const cascade = context.services.rpc.resolve('temporarySessions/cascadeDeleteParent')
+            if (cascade !== null) await cascade.handler(cascade.action, { parentSessionId: sessionId })
+          } catch {
+            // Temporary sessions module may be disabled.
+          }
         },
         onCliSessionRestored: (record) => {
           try {
