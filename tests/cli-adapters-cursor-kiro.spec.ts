@@ -105,6 +105,61 @@ test('Cursor ACP 使用 cursor-agent acp，映射文本和工具事件且不伪�
   driver.dispose()
 })
 
+test('通用 ACP 忽略用户消息与显式 user 角色块，不影响合法助手正文、思考与工具事件', async () => {
+  const driver = new CursorCliDriver({
+    binaries: ['fake-cursor-agent'],
+    spawnSync: fakeDetection,
+    spawn: (() => {
+      const stdout = new PassThrough(); const stderr = new PassThrough()
+      const stdin = { write(data: string): boolean {
+        const request = JSON.parse(data) as { id?: number; method?: string }
+        const result = request.method === 'session/new' ? { sessionId: 'cursor-user-echo' } : request.method === 'session/prompt' ? { stopReason: 'end_turn' } : {}
+        if (request.method === 'session/prompt') {
+          const emit = (update: Record<string, unknown>) => {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'cursor-user-echo', update } })}\n`)
+          }
+          emit({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'echoed user chunk' } })
+          emit({ sessionUpdate: 'user_message_chunk', content: { type: 'thinking', text: 'echoed user thinking' } })
+          emit({ sessionUpdate: 'user_message', content: { type: 'text', text: 'echoed user message' } })
+          emit({ sessionUpdate: 'message_chunk', role: 'user', content: { type: 'text', text: 'role user body' } })
+          emit({ sessionUpdate: 'message_chunk', role: 'user', content: { type: 'thinking', text: 'role user thinking' } })
+          emit({ sessionUpdate: 'text', role: 'user', text: 'role user text' })
+          emit({ sessionUpdate: 'text_delta', role: 'user', delta: 'role user delta' })
+          emit({ sessionUpdate: 'agent_message', role: 'user', text: 'role user conflict' })
+          emit({ type: 'thinking', role: 'user', text: 'role user thinking type' })
+          emit({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'real-thought' } })
+          emit({ sessionUpdate: 'tool_call', toolCallId: 'tool-role-1', name: 'assign_role', role: 'user', status: 'completed', rawOutput: 'ok' })
+          emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'agent-' } })
+          emit({ sessionUpdate: 'message_chunk', content: { type: 'text', text: 'generic-' } })
+          emit({ sessionUpdate: 'text_delta', delta: 'delta' })
+        }
+        if (request.id !== undefined) stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result })}\n`)
+        return true
+      } }
+      return { stdout, stderr, stdin, kill() { stdout.end(); stderr.end(); return true } }
+    }) as never,
+  })
+  try {
+    const chunks = []
+    for await (const chunk of driver.executeTurn({ sessionId: 'cursor-user-echo-dsh', messages: [], prompt: '执行' })) chunks.push(chunk)
+    assert.deepEqual(
+      chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text),
+      ['agent-', 'generic-', 'delta'],
+    )
+    assert.deepEqual(
+      chunks.filter((chunk) => chunk.type === 'reasoning-delta').map((chunk) => chunk.text),
+      ['real-thought'],
+    )
+    assert.deepEqual(
+      chunks.filter((chunk) => chunk.type === 'tool-event').map((chunk) => ({ callId: chunk.callId, toolName: chunk.toolName, status: chunk.status })),
+      [{ callId: 'tool-role-1', toolName: 'assign_role', status: 'completed' }],
+    )
+    assert.equal(chunks.at(-1)?.type, 'finish')
+  } finally {
+    driver.dispose()
+  }
+})
+
 test('通用 ACP 将 Cursor 权限请求交给 DSH 回传 Provider 选项', async () => {
   let promptId = 0
   let reply: Record<string, unknown> | undefined
