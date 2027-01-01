@@ -1293,6 +1293,9 @@ function workBuddyDirectLaunchSpec(
   // 优先选择桌面随包提供的 WorkBuddy 专用入口，缺少时才沿用完整 ACP。
   const isEsmEntry = /\.mjs$/iu.test(cliCommand)
   const useLite = workBuddyHasLiteBundle(cliCommand)
+  // 5.13.2 桌面端已迁移登录文件，CLI 默认仍会读 CodeBuddyExtension 下的旧副本。
+  const desktopAuth = join(configRoot, 'auth', 'workbuddy-desktop.info')
+  const useDesktopAuth = !environment.CODEBUDDY_AUTH_FILE_PATH?.trim() && isAbsolute(desktopAuth) && isFile(desktopAuth)
   const snapshot = join(configRoot, 'cache/acc-product-config-v3.json')
   const productConfig = ['ACC_PRODUCT_CONFIG_PATH', 'ACC_PRODUCT_CONFIG_V3', 'ACC_PRODUCT_CONFIG_V2', 'ACC_PRODUCT_CONFIG']
     .some((name) => environment[name] !== undefined)
@@ -1312,6 +1315,7 @@ function workBuddyDirectLaunchSpec(
       ELECTRON_RUN_AS_NODE: '1',
       WORKBUDDY_CONFIG_DIR: configRoot,
       CODEBUDDY_CONFIG_DIR: configRoot,
+      ...(useDesktopAuth ? { CODEBUDDY_AUTH_FILE_PATH: desktopAuth } : {}),
       ...(!productConfig && isFile(snapshot) ? { ACC_PRODUCT_CONFIG_PATH: snapshot } : {}),
       ...(useLite ? {
         CODEBUDDY_FORCE_LITE_WB_BUNDLE: '1',
