@@ -13,6 +13,7 @@ export interface WorkspaceMcpTransportOptions {
   /** Missing or empty keys leave the transport inactive; there is no anonymous mode. */
   readonly apiKey?: string
   readonly pairedKey?: string
+  readonly pairedKeys?: readonly string[]
   readonly listTools: (signal: AbortSignal) => readonly WorkspaceMcpTool[] | Promise<readonly WorkspaceMcpTool[]>
   readonly callTool: (name: string, args: Readonly<Record<string, unknown>>, signal: AbortSignal) => unknown | Promise<unknown>
   readonly serverInfo?: { readonly name: string; readonly version: string }
@@ -181,7 +182,11 @@ async function handleHttpRequest(
   response.once('close', () => { if (!response.writableEnded) abortRequest() })
   const requestSignal = AbortSignal.any([lifetime, requestLifetime.signal])
   const key = getKey()
-  if (key === null || !(authorized(request, key) || (options.pairedKey && authorized(request, options.pairedKey)))) {
+  const pairedKeys = [
+    ...(options.pairedKey ? [options.pairedKey] : []),
+    ...(options.pairedKeys ?? []),
+  ]
+  if (key === null || !(authorized(request, key) || pairedKeys.some((candidate) => candidate !== '' && authorized(request, candidate)))) {
     writeJson(response, 401, { error: 'unauthorized' }, limits.maxResponseBytes)
     return
   }

@@ -2,7 +2,7 @@ import type { FeatureModule } from '../../shared/contracts/feature.js'
 import { debugWarn } from '../../shared/debug.js'
 import { CodingNsRpcError } from '../rpc-table.js'
 import { startWorkspaceMcpTransport, WORKSPACE_MCP_LARGE_RESPONSE_BYTES } from '../workspace-mcp/transport.js'
-import { FileWorkspaceMcpApiKeyStore, generateWorkspaceMcpApiKey, outcomeGoMcpKey } from '../workspace-mcp/api-key-store.js'
+import { FileWorkspaceMcpApiKeyStore, botSeatMcpKey, generateWorkspaceMcpApiKey, outcomeGoMcpKey } from '../workspace-mcp/api-key-store.js'
 import type { WorkspaceMcpApiKeyStore } from '../workspace-mcp/api-key-store.js'
 import { WorkspaceMcpMessageQueue, MCP_MESSAGE_PREFIX } from '../workspace-mcp/message-queue-handler.js'
 import { createWorkspaceMcpToolHandlers, loadWorkspaceMcpAdapterNames, resolveWorkspaceMcpSessionAdapter, workspaceMcpSessionWorkspaceId, type WorkspaceMcpAdapterRegistry } from '../workspace-mcp/tools.js'
@@ -272,7 +272,7 @@ export function createWorkspaceMcpHostFeature(options: {
           try {
             const next = await startWorkspaceMcpTransport({
               apiKey: key,
-              pairedKey: outcomeGoMcpKey(key),
+              pairedKeys: [botSeatMcpKey(key), outcomeGoMcpKey(key)],
               maxResponseBytes: WORKSPACE_MCP_LARGE_RESPONSE_BYTES,
               listTools: (signal) => toolset.listTools(signal),
               callTool: (name, args, signal) => toolset.callTool(name, args, signal),
@@ -312,12 +312,12 @@ export function createWorkspaceMcpHostFeature(options: {
       }
 
       context.resources.add(context.services.rpc.register('workspaceMcp', async (action, _payload, rpcContext) => {
-        if (action === 'pair-outcomego') {
-          if (!isOwner(rpcContext)) throw new CodingNsRpcError('CODINGNS_RPC_FORBIDDEN', 'Only the Host owner can pair OutcomeGo.')
+        if (action === 'pair-botseat' || action === 'pair-outcomego') {
+          if (!isOwner(rpcContext)) throw new CodingNsRpcError('CODINGNS_RPC_FORBIDDEN', 'Only the Host owner can pair BotSeat.')
           const url = validateWebhookUrl(asRecord(_payload)?.webhookUrl)
           const parsed = new URL(url)
           const id = /\/api\/plugin-webhooks\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/iu.exec(parsed.pathname)?.[1]
-          if (!id || parsed.search || parsed.hash) throw new TypeError('Invalid OutcomeGo account webhook URL.')
+          if (!id || parsed.search || parsed.hash) throw new TypeError('Invalid BotSeat account webhook URL.')
           return changeKey(async () => {
             if (!settings) throw new Error('Host settings unavailable.')
             await reconcileTail
@@ -339,10 +339,11 @@ export function createWorkspaceMcpHostFeature(options: {
             const now = new Date().toISOString()
             const destination = existing
               ? await webhookStore.updateDestination(existing.id, { url, enabled: true, eventTypes: [...new Set([...existing.eventTypes, ...events])] })
-              : await webhookStore.createDestination({ id, name: 'OutcomeGo', url, secret: randomBytes(32).toString('base64url'),
+              : await webhookStore.createDestination({ id, name: 'BotSeat', url, secret: randomBytes(32).toString('base64url'),
                 enabled: true, workspaceIds: null, includeLastMessage: false, eventTypes: events, createdAt: now, updatedAt: now })
             await reconcileWebhooks()
-            return { token: outcomeGoMcpKey(key), webhookSecret: destination.secret, destinationId: destination.id }
+            const token = action === 'pair-botseat' ? botSeatMcpKey(key) : outcomeGoMcpKey(key)
+            return { token, webhookSecret: destination.secret, destinationId: destination.id }
           })
         }
         if (action === 'message-origin') {

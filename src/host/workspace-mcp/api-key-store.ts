@@ -48,7 +48,12 @@ export function generateWorkspaceMcpApiKey(): string {
   return randomBytes(32).toString('base64url')
 }
 
-/** A paired client never receives the owner's key. Owner rotation revokes both credentials. */
+/** A paired client never receives the owner's key. Owner rotation revokes all derived credentials. */
+export function botSeatMcpKey(ownerKey: string): string {
+  return createHmac('sha256', ownerKey).update('workspace-mcp/botseat/v1').digest('base64url')
+}
+
+/** Legacy paired key derivation retained for existing OutcomeGo-named clients. */
 export function outcomeGoMcpKey(ownerKey: string): string {
   return createHmac('sha256', ownerKey).update('workspace-mcp/outcomego/v1').digest('base64url')
 }
