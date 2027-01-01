@@ -11,19 +11,27 @@ import { DSH_VERSION } from '../src/shared/contracts/version.ts'
 
 const now = Date.parse('2026-11-11T00:00:00.000Z')
 
-test('owner pairing is repeatable and keeps existing MCP clients connected', async () => {
+test('owner pairing is repeatable, supports BotSeat and legacy OutcomeGo alias, and keeps existing MCP clients connected', async () => {
   const f = await fixture()
   try {
     const input = { webhookUrl: 'http://127.0.0.1:8100/api/plugin-webhooks/00000000-0000-4000-8000-000000000001' }
-    const pair = f.rpc('pair-outcomego')
+    const pair = f.rpc('pair-botseat')
+    const legacyPair = f.rpc('pair-outcomego')
     await assert.rejects(pair(input), /Only the Host owner/)
+    await assert.rejects(legacyPair(input), /Only the Host owner/)
     f.setOwner(true)
     const { apiKey, url } = await f.rpc('generate-key')({}) as { apiKey: string; url: string }
     const [first, retry] = await Promise.all([pair(input), pair(input)]) as Array<{ token: string; webhookSecret: string }>
     assert.deepEqual(first, retry)
     assert.notEqual(first!.token, apiKey)
-    assert.equal((await f.store.snapshot()).destinations.length, 1)
-    for (const key of [apiKey, first!.token]) {
+    const legacy = await legacyPair(input) as { token: string; webhookSecret: string }
+    assert.equal(legacy.webhookSecret, first!.webhookSecret)
+    assert.notEqual(legacy.token, apiKey)
+    assert.notEqual(legacy.token, first!.token)
+    const snapshot = await f.store.snapshot()
+    assert.equal(snapshot.destinations.length, 1)
+    assert.equal(snapshot.destinations[0]?.name, 'BotSeat')
+    for (const key of [apiKey, first!.token, legacy.token]) {
       const response = await fetch(url, { method: 'POST', headers: {
         authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
       }, body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'ping' }) })
