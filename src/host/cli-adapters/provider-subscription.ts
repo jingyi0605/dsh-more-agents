@@ -60,7 +60,7 @@ export class ProviderSubscriptionService {
     this.zcodeProviderOptions = options.zcode ?? {}
     this.qoder = new QoderSubscriptionService({ ...shared, variant: 'qoder', ...options.qoder })
     this.qoderCn = new QoderSubscriptionService({ ...shared, variant: 'qoder-cn', ...options.qoderCn })
-    this.codebuddy = new CodeBuddySubscriptionService({ ...shared, ...options.codebuddy })
+    this.codebuddy = options.codeBuddyService ?? new CodeBuddySubscriptionService({ ...shared, ...options.codebuddy })
     this.antigravity = options.antigravityService ?? new AntigravitySubscriptionService({ ...shared, ...options.antigravity })
   }
 
@@ -129,7 +129,7 @@ export class ProviderSubscriptionService {
     if (adapterId === 'claude-code') return this.claudeCode.read(options).then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'anthropic' }), ''))
     if (adapterId === 'grok') return this.grok.read(options).then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'xai' }), ''))
     if (adapterId === 'command-code') return this.commandCode?.read() ?? null
-    if (adapterId === 'codebuddy' || adapterId === 'workbuddy') return this.codebuddy.read(adapterId)
+    if (adapterId === 'codebuddy' || adapterId === 'workbuddy') return this.codebuddy.read(adapterId, options)
     return null
   }
 
@@ -228,6 +228,8 @@ export interface ProviderSubscriptionOptions {
   readonly antigravityService?: AntigravitySubscriptionService
   /** Reuse the Host-owned Claude Code reader to retain usage cache and 429 backoff across rebuilds. */
   readonly claudeCodeService?: ClaudeCodeSubscriptionService
+  /** Reuse the Host-owned CodeBuddy/WorkBuddy reader to retain WorkBuddy usage cache and in-flight dedup across rebuilds. */
+  readonly codeBuddyService?: CodeBuddySubscriptionService
   /** 所有读取器共用的网络超时（毫秒）；单项服务显式给出时优先。 */
   readonly timeoutMs?: number
 }

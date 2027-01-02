@@ -23,6 +23,7 @@ import {
   computeAdapterTipPlacement,
   computeOverviewPopoverPosition,
   ENVIRONMENT_SUBSCRIPTION_CACHE_KEY,
+  EnvironmentSubscriptionOverview,
   EnvironmentSubscriptionPopover,
   environmentSubscriptionCacheKey,
   formatCompactResetCountdown,
@@ -36,6 +37,9 @@ import {
   writeCachedOverviewSnapshot,
   type OverviewStorageLike,
 } from '../src/client/environment-subscription-strip.js'
+import { notifySubscriptionUsageRefresh } from '../src/client/subscription-refresh.js'
+import { createHookRenderer } from './fixtures/react-hook-renderer.js'
+import { setImmediate } from 'node:timers/promises'
 import { resolveCodingNsTranslator } from '../src/client/locale.js'
 
 function adapterDescriptor(
@@ -1213,5 +1217,180 @@ test('CodexSubscriptionService caches app-server responses, coalesces concurrent
     if (prevBaseUrl === undefined) delete process.env.OPENAI_BASE_URL
     else process.env.OPENAI_BASE_URL = prevBaseUrl
     rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('EnvironmentSubscriptionOverview 在 workbuddy 初始 empty 后接收登录成功事件会重拉并显示卡片且严格按 Host 隔离', async () => {
+  const store = new Map<string, string>()
+  const storage: OverviewStorageLike = {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => { store.set(key, value) },
+    removeItem: (key) => { store.delete(key) },
+  }
+  const makeFakeDom = (pathname: string) => ({
+    visibilityState: 'visible',
+    defaultView: { location: { pathname } },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null },
+    querySelectorAll() { return [] },
+  }) as unknown as Document
+  const makeHostEl = () => ({ hidden: true, style: { display: 'none' } }) as unknown as HTMLElement
+
+  const calls: Array<{ endpoint: string; payload: Record<string, unknown> }> = []
+  let workbuddyLoggedIn = false
+  const rpc = {
+    async call(_channel: string, endpoint: string, payload: Record<string, unknown>) {
+      calls.push({ endpoint, payload })
+      if (endpoint !== 'cli/subscription/overview') return { ok: true, value: null }
+      if (payload.mode === 'candidates') {
+        return {
+          ok: true,
+          value: {
+            candidates: [
+              { id: 'codex', name: 'Codex' },
+              { id: 'workbuddy', name: 'WorkBuddy' },
+            ],
+          },
+        }
+      }
+      if (payload.adapterId === 'codex') {
+        return {
+          ok: true,
+          value: {
+            adapterId: 'codex',
+            status: 'ok',
+            entry: {
+              adapterId: 'codex',
+              adapterName: 'Codex',
+              usage: emptyUsage({
+                planType: 'plus',
+                primary: { usedPercent: 20, remainingPercent: 80, windowDurationMins: 300, resetsAt: null },
+              }),
+            },
+            capturedAt: '2027-01-02T00:00:00.000Z',
+          },
+        }
+      }
+      if (payload.adapterId === 'workbuddy') {
+        if (!workbuddyLoggedIn) {
+          return { ok: true, value: { adapterId: 'workbuddy', status: 'empty', entry: null, capturedAt: '2027-01-02T00:00:00.000Z' } }
+        }
+        return {
+          ok: true,
+          value: {
+            adapterId: 'workbuddy',
+            status: 'ok',
+            entry: {
+              adapterId: 'workbuddy',
+              adapterName: 'WorkBuddy',
+              usage: emptyUsage({
+                planType: 'Pro',
+                provider: { id: 'workbuddy', displayName: 'WorkBuddy', baseUrl: 'https://www.workbuddy.cn', capability: 'official-balance', logoUrl: '' },
+                providerBalance: {
+                  upstreamUrl: 'https://www.workbuddy.cn',
+                  currency: null,
+                  unit: 'credits',
+                  balance: 800,
+                  remaining: 800,
+                  used: 200,
+                  total: 1000,
+                  requests: null,
+                  inputTokens: null,
+                  outputTokens: null,
+                  planName: 'Pro',
+                  details: [],
+                },
+              }),
+            },
+            capturedAt: '2027-01-02T00:01:00.000Z',
+          },
+        }
+      }
+      return { ok: true, value: null }
+    },
+  }
+
+  // 1) local 视图：初始 workbuddy=empty -> 仅显示 codex；远端 peer-a 事件忽略；local 登录事件触发重拉并写入缓存
+  const localDom = makeFakeDom('/workspaces/local-ws')
+  const localHostEl = makeHostEl()
+  const localProps = {
+    rpc: rpc as never,
+    hostEl: localHostEl,
+    dom: localDom,
+    storage,
+    getRefreshIntervalMins: () => 0,
+  }
+  const localRenderer = createHookRenderer(EnvironmentSubscriptionOverview, localProps, { checkHookOrder: true })
+  try {
+    localRenderer.render(localProps)
+    await setImmediate()
+    await setImmediate()
+    localRenderer.render(localProps)
+    const initialCached = readCachedOverviewSnapshot(storage, environmentSubscriptionCacheKey('local'))
+    assert.deepEqual(initialCached?.entries.map((e) => e.adapterId), ['codex'])
+
+    // 远端 peer-a 的登录成功事件不得刷新 local 视图
+    const callsBeforeRemote = calls.length
+    notifySubscriptionUsageRefresh(rpc as never, {
+      adapterId: 'workbuddy',
+      sessionId: createVirtualSessionId('peer-a', 'wb-remote'),
+      force: true,
+    })
+    await setImmediate()
+    assert.equal(calls.length, callsBeforeRemote)
+
+    // local 登录成功 -> 重拉 candidates + workbuddy(refresh: true) 并写入缓存
+    workbuddyLoggedIn = true
+    notifySubscriptionUsageRefresh(rpc as never, {
+      adapterId: 'workbuddy',
+      sessionId: 'wb-local-1',
+      force: true,
+    })
+    await setImmediate()
+    await setImmediate()
+    const rendered = localRenderer.render(localProps)
+    assert.ok(rendered !== null)
+    const updatedCached = readCachedOverviewSnapshot(storage, environmentSubscriptionCacheKey('local'))
+    assert.deepEqual(updatedCached?.entries.map((e) => e.adapterId), ['codex', 'workbuddy'])
+    const wbRefreshCall = calls.findLast((c) => c.payload.adapterId === 'workbuddy')
+    assert.equal(wbRefreshCall?.payload.refresh, true)
+    assert.equal(wbRefreshCall?.payload.sessionId, 'wb-local-1')
+  } finally {
+    localRenderer.dispose()
+  }
+
+  // 卸载后不再响应刷新事件
+  const callsAfterDispose = calls.length
+  notifySubscriptionUsageRefresh(rpc as never, { adapterId: 'workbuddy', sessionId: 'wb-local-2', force: true })
+  await setImmediate()
+  assert.equal(calls.length, callsAfterDispose)
+
+  // 2) 远端 peer-a 视图：普通本地 sessionId 'wb-local-1' 的刷新事件绝不得串刷 peer-a
+  const remoteWsId = createVirtualWorkspaceId('peer-a', 'ws-1')
+  const remoteDom = makeFakeDom(`/workspaces/${encodeURIComponent(remoteWsId)}`)
+  const remoteHostEl = makeHostEl()
+  const remoteProps = {
+    rpc: rpc as never,
+    hostEl: remoteHostEl,
+    dom: remoteDom,
+    storage,
+    getRefreshIntervalMins: () => 0,
+  }
+  const remoteRenderer = createHookRenderer(EnvironmentSubscriptionOverview, remoteProps, { checkHookOrder: true })
+  try {
+    remoteRenderer.render(remoteProps)
+    await setImmediate()
+    await setImmediate()
+    const callsBeforeLocalEvent = calls.length
+    notifySubscriptionUsageRefresh(rpc as never, {
+      adapterId: 'workbuddy',
+      sessionId: 'wb-local-1',
+      force: true,
+    })
+    await setImmediate()
+    assert.equal(calls.length, callsBeforeLocalEvent)
+  } finally {
+    remoteRenderer.dispose()
   }
 })

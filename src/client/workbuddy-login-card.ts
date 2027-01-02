@@ -13,6 +13,7 @@ import { useCodingNsTranslator, type CodingNsTranslator } from './locale.js'
 import { callCodingNsRpcResult } from './rpc-call.js'
 import { loadCliSessionConfig } from './cli-session-config-cache.js'
 import { publishSessionAdapter, sessionAdapterId, subscribeSessionAdapters } from './session-adapter-cache.js'
+import { notifySubscriptionUsageRefresh } from './subscription-refresh.js'
 import { dshThemeColor } from './theme.js'
 import { uiFontSize } from './font-scale.js'
 
@@ -43,6 +44,29 @@ const METHOD_LABEL_KEYS: Record<WorkBuddyLoginMethodId, string> = {
 }
 
 const unsupportedLoginHosts = new WeakMap<CodingNsRpcClient, Map<string, number>>()
+const notifiedSucceededKeys = new WeakMap<CodingNsRpcClient, Set<string>>()
+const MAX_NOTIFIED_SUCCEEDED_KEYS = 100
+
+function notifyWorkBuddyLoginSucceededOnce(
+  rpc: CodingNsRpcClient,
+  sessionId: string,
+  state: WorkBuddyLoginState | null,
+): void {
+  if (state === null || state.status !== 'succeeded' || sessionId === '') return
+  const key = dismissalKey(sessionId, state)
+  let seen = notifiedSucceededKeys.get(rpc)
+  if (seen === undefined) {
+    seen = new Set()
+    notifiedSucceededKeys.set(rpc, seen)
+  }
+  if (seen.has(key)) return
+  if (seen.size >= MAX_NOTIFIED_SUCCEEDED_KEYS) {
+    const oldest = seen.values().next().value
+    if (oldest !== undefined) seen.delete(oldest)
+  }
+  seen.add(key)
+  notifySubscriptionUsageRefresh(rpc, { adapterId: 'workbuddy', sessionId, force: true })
+}
 
 function loginHostKey(sessionId: string): string {
   return parseVirtualSessionId(sessionId)?.hostId ?? '__local__'
@@ -467,6 +491,7 @@ function createWorkBuddyLoginDock(services: CodingNsClientServices) {
           const incoming = parseWorkBuddyLoginState(result.value)
           stateRef.current = incoming
           setSnapshot({ sessionId, state: incoming })
+          notifyWorkBuddyLoginSucceededOnce(services.rpc, sessionId, incoming)
           if (incoming === null || incoming.status === 'idle') {
             setActionError(null)
           }
@@ -674,6 +699,7 @@ function createWorkBuddyLoginDock(services: CodingNsClientServices) {
           const nextState = parseWorkBuddyLoginState(result.value)
           stateRef.current = nextState
           setSnapshot({ sessionId, state: nextState })
+          notifyWorkBuddyLoginSucceededOnce(services.rpc, sessionId, nextState)
           if (isActiveLoginStatus(nextState?.status)) {
             triggerRefreshRef.current?.(false)
           }

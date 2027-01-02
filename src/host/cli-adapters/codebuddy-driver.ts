@@ -1705,24 +1705,130 @@ function workBuddyBundledCommandsInRoot(root: string, platform: NodeJS.Platform)
   return []
 }
 
-function bundledWorkBuddyCommands(platform: NodeJS.Platform, environment: Readonly<Record<string, string | undefined>>): readonly string[] {
+export interface ResolveWorkBuddyElectronOptions {
+  readonly electronPath?: string
+  readonly cliPath?: string
+  readonly platform?: NodeJS.Platform
+  readonly environment?: Readonly<Record<string, string | undefined>>
+  readonly homeDirectory?: string
+}
+
+/**
+ * 解析 WorkBuddy 自带的 Electron 主程序路径，供 ACP 驱动与只读计费子进程共用。
+ * Windows 优先选择 `versions\<ver>\WorkBuddy-app.exe`，避免误启动根目录的壳启动器 `WorkBuddy.exe`。
+ * 兼容 `WORKBUDDY_ELECTRON_PATH`、`WORKBUDDY_CLI_PATH` 与 `CODINGNS_AGENT_WORKBUDDY_PATH`；Linux 不猜路径返回 null。
+ */
+export function resolveWorkBuddyElectronExecutable(options: ResolveWorkBuddyElectronOptions = {}): string | null {
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32' && platform !== 'darwin') return null
+  const environment = options.environment ?? process.env
+  const homeDirectory = options.homeDirectory?.trim() || environment.HOME?.trim() || homedir()
+
+  const explicitElectron = options.electronPath?.trim() || environmentValue(environment, 'WORKBUDDY_ELECTRON_PATH')?.trim()
+  if (explicitElectron) return explicitElectron
+
+  const explicitCli = options.cliPath?.trim() || environmentValue(environment, 'WORKBUDDY_CLI_PATH')?.trim()
+  if (explicitCli) {
+    const resolvedFromCli = resolveWorkBuddyElectronFromCliPath(explicitCli, platform)
+    if (resolvedFromCli !== null) return resolvedFromCli
+  }
+
+  const override = readAdapterInstallLocationOverride(WORKBUDDY_PROFILE.adapterId, environment)
+  if (override !== null) {
+    return resolveWorkBuddyElectronFromOverride(override.path, platform)
+  }
+
+  for (const root of workBuddyDefaultInstallRoots(platform, environment, homeDirectory)) {
+    const resolved = findWorkBuddyElectronInInstallRoot(root, platform)
+    if (resolved !== null) return resolved
+  }
+  return null
+}
+
+function isExistingFile(path: string): boolean {
+  try { return statSync(path).isFile() } catch { return false }
+}
+
+function resolveWorkBuddyElectronFromCliPath(cliPath: string, platform: NodeJS.Platform): string | null {
   if (platform === 'darwin') {
-    const roots = [
+    const appRoot = cliPath.match(/^(.*\.app)\/Contents\/Resources\//u)?.[1]
+    if (appRoot === undefined) return null
+    const electron = join(appRoot, 'Contents/MacOS/Electron')
+    return isExistingFile(electron) ? electron : null
+  }
+  const bundledRoot = workBuddyBundledAppRoot(cliPath)
+  if (bundledRoot === undefined) return null
+  return findWorkBuddyElectronInInstallRoot(bundledRoot, platform)
+}
+
+function resolveWorkBuddyElectronFromOverride(overridePath: string, platform: NodeJS.Platform): string | null {
+  let stats: ReturnType<typeof statSync>
+  try {
+    stats = statSync(overridePath)
+  } catch {
+    return null
+  }
+  if (stats.isDirectory()) {
+    return findWorkBuddyElectronInInstallRoot(overridePath, platform)
+  }
+  if (!stats.isFile()) return null
+  if (platform === 'win32') {
+    const lowerName = basename(overridePath).toLowerCase()
+    if (WORKBUDDY_WINDOWS_EXECUTABLES.includes(lowerName as typeof WORKBUDDY_WINDOWS_EXECUTABLES[number])) {
+      // 用户可能把 CODINGNS_AGENT_WORKBUDDY_PATH 指向外层外壳 WorkBuddy.exe：
+      // 若同级 versions\<ver> 下存在真正的 Electron 主程序，必须优先选用它。
+      const versionRoots = workBuddyVersionRoots(dirname(overridePath))
+      for (const versionRoot of versionRoots) {
+        const versionExe = findWorkBuddyWindowsExecutable(versionRoot)
+        if (versionExe !== undefined) return versionExe
+      }
+      if (versionRoots.length > 0 && !lowerName.endsWith('-app.exe')) return null
+      return overridePath
+    }
+    return resolveWorkBuddyElectronFromCliPath(overridePath, platform)
+  }
+  return resolveWorkBuddyElectronFromCliPath(overridePath, platform)
+}
+
+function findWorkBuddyElectronInInstallRoot(root: string, platform: NodeJS.Platform): string | null {
+  const versionRoots = workBuddyVersionRoots(root)
+  if (platform === 'darwin') {
+    for (const installRoot of [...versionRoots, root]) {
+      const electron = join(installRoot, 'Contents/MacOS/Electron')
+      if (isExistingFile(electron)) return electron
+    }
+    return null
+  }
+  for (const versionRoot of versionRoots) {
+    const versionExe = findWorkBuddyWindowsExecutable(versionRoot)
+    if (versionExe !== undefined) return versionExe
+  }
+  // 存在 versions 子目录时，安装根目录的 WorkBuddy.exe 只是 ~655KB 外壳启动器，禁止用于 --eval。
+  if (versionRoots.length > 0) return null
+  return findWorkBuddyWindowsExecutable(root) ?? null
+}
+
+function workBuddyDefaultInstallRoots(
+  platform: NodeJS.Platform,
+  environment: Readonly<Record<string, string | undefined>>,
+  homeDirectory: string = homedir(),
+): readonly string[] {
+  if (platform === 'darwin') {
+    return [
       '/Applications/WorkBuddy AI.app',
       '/Applications/WorkBuddy.app',
-      join(homedir(), 'Applications/WorkBuddy AI.app'),
-      join(homedir(), 'Applications/WorkBuddy.app'),
+      join(homeDirectory, 'Applications/WorkBuddy AI.app'),
+      join(homeDirectory, 'Applications/WorkBuddy.app'),
     ]
-    return roots.flatMap((root) => workBuddyBundledCommandsInRoot(root, platform)).filter(existsSync)
   }
   if (platform === 'win32') {
     const userProfile = environmentValue(environment, 'USERPROFILE')?.trim()
     const local = environmentValue(environment, 'LOCALAPPDATA')?.trim()
       || (userProfile ? join(userProfile, 'AppData', 'Local') : undefined)
-      || join(homedir(), 'AppData/Local')
+      || join(homeDirectory, 'AppData/Local')
     const programFiles = environmentValue(environment, 'ProgramFiles')?.trim() || 'C:\\Program Files'
     const programFilesX86 = environmentValue(environment, 'ProgramFiles(x86)')?.trim()
-    const roots = uniquePaths([
+    return uniquePaths([
       join(local, 'Programs/WorkBuddy AI'),
       join(local, 'Programs/WorkBuddy'),
       join(programFiles, 'WorkBuddy AI'),
@@ -1732,6 +1838,16 @@ function bundledWorkBuddyCommands(platform: NodeJS.Platform, environment: Readon
         join(programFilesX86, 'WorkBuddy'),
       ] : []),
     ])
+  }
+  return []
+}
+
+function bundledWorkBuddyCommands(platform: NodeJS.Platform, environment: Readonly<Record<string, string | undefined>>): readonly string[] {
+  const roots = workBuddyDefaultInstallRoots(platform, environment)
+  if (platform === 'darwin') {
+    return roots.flatMap((root) => workBuddyBundledCommandsInRoot(root, platform)).filter(existsSync)
+  }
+  if (platform === 'win32') {
     return roots.flatMap((root) => workBuddyBundledCommandsInRoot(root, platform))
   }
   return []

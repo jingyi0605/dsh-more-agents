@@ -15,6 +15,8 @@ import {
   parseWorkBuddyLoginState,
   registerWorkBuddyLoginUi,
 } from '../src/client/workbuddy-login-card.js'
+import { subscribeSubscriptionUsageRefresh } from '../src/client/subscription-refresh.js'
+import { invalidateSubscriptionUsageCacheForHost } from '../src/client/subscription-slot.js'
 import { createVirtualSessionId } from '../src/shared/contracts/peer-host.js'
 import type { WorkBuddyLoginState } from '../src/shared/contracts/workbuddy-login.js'
 import { createHookRenderer } from './fixtures/react-hook-renderer.js'
@@ -674,6 +676,86 @@ test('adapter 未缓存且 running 时先通过 session/get 识别 WorkBuddy，�
     assert.equal(rendered.props.state.willContinueSession, true)
     assert.equal(wbStatusCallCount, 2)
   } finally {
+    renderer.dispose()
+    dispose()
+  }
+})
+
+test('登录进入 succeeded 时通知用量视图刷新且同一成功态只触发一次，卸载后不再收到事件', async t => {
+  const fakeDoc = installFakeDocument(false)
+  t.after(() => {
+    fakeDoc.restore()
+    removeSessionAdapter('wb-refresh-1')
+  })
+  publishSessionAdapter('wb-refresh-1', 'workbuddy')
+
+  const rpc = {
+    async call(_channel: string, endpoint: string) {
+      if (endpoint === 'cli/workbuddy/login/status') {
+        return { ok: true, value: status }
+      }
+      return { ok: true, value: null }
+    },
+  }
+  let status: WorkBuddyLoginState = makeState({ sessionId: 'wb-refresh-1', status: 'pending', updatedAt: '2027-01-02T00:00:01.000Z' })
+  const events: Array<{ adapterId: string; sessionId?: string; force?: boolean }> = []
+  const unsubscribe = subscribeSubscriptionUsageRefresh(rpc as never, (event) => events.push(event))
+
+  let dockComponent: any
+  const dispose = registerWorkBuddyLoginUi({
+    slots: {
+      inject: (_name: string, mount: () => () => void) => mount(),
+      register: (_options: Record<string, unknown>, component: unknown) => {
+        dockComponent = component
+        return () => { dockComponent = undefined }
+      },
+    },
+    locale: makeLocale(wbZh),
+    rpc,
+  } as never)
+
+  const props = (running: boolean) => ({
+    sessionId: 'wb-refresh-1',
+    useSession: (select: (s: { running: boolean }) => unknown) => select({ running }),
+  })
+  const renderer = createHookRenderer(dockComponent, props(true), { checkHookOrder: true })
+  try {
+    renderer.render(props(true))
+    await setImmediate()
+    assert.equal(events.length, 0)
+
+    // 进入 succeeded -> 立即触发一次 force 刷新通知
+    status = makeState({ sessionId: 'wb-refresh-1', status: 'succeeded', authUrl: null, updatedAt: '2027-01-02T00:00:10.000Z' })
+    renderer.render(props(false))
+    await setImmediate()
+    await setImmediate()
+    assert.deepEqual(events, [{ adapterId: 'workbuddy', sessionId: 'wb-refresh-1', force: true }])
+
+    // 同一 succeeded 快照再次轮询 -> 不重复触发
+    renderer.render(props(true))
+    await setImmediate()
+    assert.equal(events.length, 1)
+
+    // 按 Host 精准清理缓存，不误伤其他 PeerHost 或其他适配器
+    const cache = new Map<string, { usage: unknown; capturedAt: number }>([
+      [JSON.stringify(['workbuddy', '', '', 'wb-refresh-1', '']), { usage: {}, capturedAt: 1 }],
+      [JSON.stringify(['workbuddy', '', '', createVirtualSessionId('peer-a', 'wb-remote'), '']), { usage: {}, capturedAt: 1 }],
+      [JSON.stringify(['codex', '', '', 'wb-refresh-1', '']), { usage: {}, capturedAt: 1 }],
+    ])
+    invalidateSubscriptionUsageCacheForHost(cache, 'workbuddy', 'wb-refresh-1')
+    assert.deepEqual([...cache.keys()], [
+      JSON.stringify(['workbuddy', '', '', createVirtualSessionId('peer-a', 'wb-remote'), '']),
+      JSON.stringify(['codex', '', '', 'wb-refresh-1', '']),
+    ])
+
+    // 退订后新成功事件不再触发旧监听器
+    unsubscribe()
+    status = makeState({ sessionId: 'wb-refresh-1', status: 'succeeded', authUrl: null, updatedAt: '2027-01-02T00:01:00.000Z' })
+    renderer.render(props(false))
+    await setImmediate()
+    assert.equal(events.length, 1)
+  } finally {
+    unsubscribe()
     renderer.dispose()
     dispose()
   }

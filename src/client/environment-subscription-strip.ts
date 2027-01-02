@@ -26,6 +26,7 @@ import {
 } from './cloud-computer-session-preview.js'
 import { getCrossHostBinding, subscribeCrossHostBindings } from './cross-host-bindings-store.js'
 import { subscribeAdapterCatalogChanged } from './adapter-catalog-watch.js'
+import { subscribeSubscriptionUsageRefresh } from './subscription-refresh.js'
 import type { CodingNsRpcClient } from './features/types.js'
 import { uiFontSize } from './font-scale.js'
 import { resolveCodingNsTranslator, useCodingNsTranslator, type CodingNsLocale, type CodingNsTranslator } from './locale.js'
@@ -142,8 +143,21 @@ export function environmentSubscriptionCacheKey(scope?: string): string {
     : ENVIRONMENT_SUBSCRIPTION_CACHE_KEY
 }
 
-function subscriptionOverviewPayload(dom: Document, payload: Readonly<Record<string, unknown>> = {}): Record<string, unknown> {
-  const sessionId = detectActiveDshSessionId(dom)?.trim()
+function resolveSubscriptionRefreshEventHostId(sessionId: string): string {
+  const trimmed = sessionId.trim()
+  const virtualSession = parseVirtualSessionId(trimmed)
+  if (virtualSession !== null) return virtualSession.hostId
+  const crossHost = getCrossHostBinding(trimmed)
+  if (crossHost !== undefined) return crossHost.agentHostId
+  return 'local'
+}
+
+function subscriptionOverviewPayload(
+  dom: Document,
+  payload: Readonly<Record<string, unknown>> = {},
+  explicitSessionId?: string,
+): Record<string, unknown> {
+  const sessionId = explicitSessionId?.trim() || detectActiveDshSessionId(dom)?.trim()
   // Keep the active session marker on both native and projected sessions. The
   // PeerHost router uses virtual IDs directly and falls back to the foreground
   // navigation Host for ordinary IDs rendered by the active SessionPanel.
@@ -1529,6 +1543,48 @@ export function EnvironmentSubscriptionOverview({
     loadOverview(false, nextHostId)
   }, [getRefreshIntervalMins, isSnapshotFreshForInterval, loadOverview, resolveActiveHostId, resolvedStorage])
 
+  const refreshAdapter = useCallback((adapterId: string, force: boolean = true, targetHostId?: string, eventSessionId?: string): void => {
+    const activeHostId = targetHostId ?? hostIdRef.current
+    if (activeHostId !== hostIdRef.current) return
+    const targetCacheKey = environmentSubscriptionCacheKey(activeHostId)
+    lastVerifiedAtRef.current.delete(activeHostId)
+    void (async () => {
+      try {
+        const discovery = await callCliRpc<CliSubscriptionOverviewCandidatesResult | CliSubscriptionOverviewSnapshot>(
+          rpc,
+          'subscription/overview',
+          subscriptionOverviewPayload(dom, { mode: 'candidates' }, eventSessionId),
+        )
+        if (disposedRef.current || hostIdRef.current !== activeHostId) return
+        if (discovery !== null && typeof discovery === 'object' && 'entries' in discovery && Array.isArray(discovery.entries)) {
+          commitSnapshotUpdate(targetCacheKey, (prev) => mergeFullOverviewSnapshot(prev, discovery))
+          return
+        }
+        const candidates = discovery !== null && typeof discovery === 'object' && 'candidates' in discovery && Array.isArray(discovery.candidates)
+          ? discovery.candidates
+          : []
+        const candidate = candidates.find((item) => item.id === adapterId)
+        if (candidate === undefined) return
+        const candidateIds = candidates.map((item) => item.id)
+        const result = await callCliRpc<CliSubscriptionOverviewAdapterResult>(
+          rpc,
+          'subscription/overview',
+          subscriptionOverviewPayload(dom, {
+            adapterId: candidate.id,
+            adapterName: candidate.name,
+            ...(force ? { refresh: true } : {}),
+          }, eventSessionId),
+        )
+        if (disposedRef.current || hostIdRef.current !== activeHostId) return
+        if (result !== null && typeof result === 'object' && typeof result.status === 'string') {
+          commitSnapshotUpdate(targetCacheKey, (prev) => mergeOverviewAdapterResult(prev, result, candidateIds))
+        }
+      } catch {
+        // Keep cached entries intact on transient single-adapter refresh failure.
+      }
+    })()
+  }, [commitSnapshotUpdate, dom, rpc])
+
   useEffect(() => {
     disposedRef.current = false
     registerExternalRefresh?.((force = false) => loadOverview(force))
@@ -1539,6 +1595,14 @@ export function EnvironmentSubscriptionOverview({
     const unsubscribeCatalog = subscribeAdapterCatalogChanged(rpc, () => {
       loadOverview(false)
     })
+    const unsubscribeUsageRefresh = subscribeSubscriptionUsageRefresh(rpc, (event) => {
+      const eventSessionId = event.sessionId?.trim() || undefined
+      const eventHostId = eventSessionId === undefined
+        ? hostIdRef.current
+        : resolveSubscriptionRefreshEventHostId(eventSessionId)
+      if (eventHostId !== hostIdRef.current) return
+      refreshAdapter(event.adapterId, event.force === true, eventHostId, eventSessionId)
+    })
     const unsubscribeHost = subscribeHostChange?.(() => {
       syncHostScope()
     })
@@ -1547,9 +1611,10 @@ export function EnvironmentSubscriptionOverview({
       registerExternalRefresh?.(null)
       registerExternalSyncHost?.(null)
       unsubscribeCatalog()
+      unsubscribeUsageRefresh()
       unsubscribeHost?.()
     }
-  }, [isSnapshotFreshForInterval, loadOverview, registerExternalRefresh, registerExternalSyncHost, rpc, subscribeHostChange, syncHostScope])
+  }, [isSnapshotFreshForInterval, loadOverview, refreshAdapter, registerExternalRefresh, registerExternalSyncHost, rpc, subscribeHostChange, syncHostScope])
 
   useEffect(() => {
     const mins = getRefreshIntervalMins?.() ?? DEFAULT_REFRESH_INTERVAL_MINS

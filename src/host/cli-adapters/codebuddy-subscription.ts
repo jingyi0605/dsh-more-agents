@@ -1,10 +1,16 @@
 import { readFileSync } from 'node:fs'
+import type { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { CliSubscriptionUsage, ProviderBalanceUsage } from '../../shared/contracts/subscription.js'
 import { createConnection } from 'node:net'
 import { resolveWorkBuddyAuthCandidates } from './workbuddy-auth.js'
+import {
+  inspectWorkBuddyAuthFiles,
+  readWorkBuddyBillingViaElectron,
+  type WorkBuddyBillingRawResult,
+} from './workbuddy-billing.js'
 
 type FetchLike = typeof fetch
 type CodeBuddyRegion = 'cn' | 'international'
@@ -13,12 +19,25 @@ type CodeBuddyRegion = 'cn' | 'international'
 export interface CodeBuddySubscriptionOptions {
   readonly fetch?: FetchLike
   readonly timeoutMs?: number
+  /** WorkBuddy 订阅内存缓存有效期（毫秒）；默认 60 秒，null 结果不缓存。 */
+  readonly cacheTtlMs?: number
+  readonly now?: () => number
   /** 测试或隔离运行时使用的 HOME；默认使用当前进程 HOME。 */
   readonly homeDirectory?: string
   /** 直接指定认证文件，生产环境一般不需要。 */
   readonly authFiles?: readonly string[]
   /** 覆盖计费 API origin，便于 fixture 和私有部署测试。 */
   readonly origins?: Partial<Record<CodeBuddyRegion, readonly string[]>>
+  /** 覆盖 WorkBuddy Electron 主程序路径，主要用于隔离测试。 */
+  readonly electronPath?: string
+  /** 覆盖子进程启动函数，主要用于隔离测试。 */
+  readonly spawn?: typeof spawn
+  readonly platform?: NodeJS.Platform
+  readonly environment?: Readonly<Record<string, string | undefined>>
+}
+
+export interface CodeBuddyReadOptions {
+  readonly refresh?: boolean
 }
 
 interface CodeBuddyAuth {
@@ -26,6 +45,7 @@ interface CodeBuddyAuth {
   readonly uid: string
   readonly domain: string
   readonly enterpriseId: string | null
+  readonly tenantId?: string | null
   readonly accountName?: string | null
 }
 
@@ -65,6 +85,7 @@ const WORKBUDDY_ORIGINS: Record<CodeBuddyRegion, readonly string[]> = {
 }
 const ACCOUNT_STATUS_VALID = 0
 const ACCOUNT_STATUS_USED_UP = 3
+const WORKBUDDY_USAGE_CACHE_TTL_MS = 60_000
 
 /**
  * 读取 CodeBuddy/WorkBuddy 官方计费摘要。
@@ -74,29 +95,138 @@ const ACCOUNT_STATUS_USED_UP = 3
  */
 export class CodeBuddySubscriptionService {
   private readonly request: FetchLike
-  readonly timeoutMs: number
+  private _timeoutMs: number
+  private readonly cacheTtlMs: number
+  private readonly now: () => number
   private readonly homeDirectory: string
   private readonly authFiles: readonly string[] | undefined
   private readonly origins: Partial<Record<CodeBuddyRegion, readonly string[]>>
+  private readonly electronPath: string | undefined
+  private readonly runSpawn: typeof spawn | undefined
+  private readonly platform: NodeJS.Platform
+  private readonly environment: Readonly<Record<string, string | undefined>> | undefined
+  private workBuddyCache: { readonly usage: CliSubscriptionUsage; readonly freshUntil: number } | null = null
+  private workBuddyInFlight: {
+    readonly epoch: number
+    readonly force: boolean
+    readonly promise: Promise<CliSubscriptionUsage | null>
+  } | null = null
+  private readonly activeWorkBuddyControllers = new Set<AbortController>()
+  private workBuddyEpoch = 0
+  private workBuddySeq = 0
+  private workBuddyCacheSeq = 0
+  private disposed = false
 
   constructor(options: CodeBuddySubscriptionOptions = {}) {
     this.request = options.fetch ?? fetch
-    this.timeoutMs = options.timeoutMs ?? 8_000
+    this._timeoutMs = options.timeoutMs ?? 8_000
+    this.cacheTtlMs = options.cacheTtlMs ?? WORKBUDDY_USAGE_CACHE_TTL_MS
+    this.now = options.now ?? Date.now
     this.homeDirectory = options.homeDirectory?.trim() || process.env.HOME?.trim() || homedir()
     this.authFiles = options.authFiles
     this.origins = options.origins ?? {}
+    this.electronPath = options.electronPath
+    this.runSpawn = options.spawn
+    this.platform = options.platform ?? process.platform
+    this.environment = options.environment
   }
 
-  async read(adapterId: string): Promise<CliSubscriptionUsage | null> {
-    if (adapterId === 'workbuddy' && this.authFiles === undefined) {
+  get timeoutMs(): number {
+    return this._timeoutMs
+  }
+
+  setTimeoutMs(timeoutMs: number): void {
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) this._timeoutMs = timeoutMs
+  }
+
+  /** 失效 WorkBuddy 用量缓存并中止在途子进程（如登录成功后立即刷新）。 */
+  invalidateWorkBuddy(): void {
+    this.workBuddyEpoch += 1
+    this.workBuddyCacheSeq = 0
+    this.workBuddyCache = null
+    this.workBuddyInFlight = null
+    for (const controller of this.activeWorkBuddyControllers) {
+      controller.abort()
+    }
+    this.activeWorkBuddyControllers.clear()
+  }
+
+  /** 释放资源并中止所有在途 WorkBuddy Electron 计费子进程。 */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.invalidateWorkBuddy()
+  }
+
+  async read(adapterId: string, options?: CodeBuddyReadOptions): Promise<CliSubscriptionUsage | null> {
+    if (adapterId !== 'workbuddy') {
+      return this.readWithRequest(adapterId, this.request)
+    }
+    if (this.disposed) return null
+    const refresh = options?.refresh === true
+    const nowMs = this.now()
+    if (!refresh && this.workBuddyCache !== null && nowMs < this.workBuddyCache.freshUntil) {
+      return this.workBuddyCache.usage
+    }
+    if (this.workBuddyInFlight !== null && (!refresh || this.workBuddyInFlight.force)) {
+      return this.workBuddyInFlight.promise
+    }
+    const epoch = this.workBuddyEpoch
+    const seq = ++this.workBuddySeq
+    const controller = new AbortController()
+    this.activeWorkBuddyControllers.add(controller)
+    const request = this.fetchWorkBuddyUsage(controller.signal)
+      .then((usage) => {
+        if (!this.disposed && epoch === this.workBuddyEpoch && seq >= this.workBuddyCacheSeq && usage !== null) {
+          this.workBuddyCacheSeq = seq
+          this.workBuddyCache = {
+            usage,
+            freshUntil: this.now() + Math.max(0, this.cacheTtlMs),
+          }
+        }
+        return usage
+      })
+      .finally(() => {
+        this.activeWorkBuddyControllers.delete(controller)
+        if (this.workBuddyInFlight?.promise === request) {
+          this.workBuddyInFlight = null
+        }
+      })
+    this.workBuddyInFlight = { epoch, force: refresh, promise: request }
+    return request
+  }
+
+  private async fetchWorkBuddyUsage(signal: AbortSignal): Promise<CliSubscriptionUsage | null> {
+    if (this.authFiles === undefined) {
       const viaIpc = await this.readWorkBuddyViaIpc()
       if (viaIpc !== null) return viaIpc
     }
-    return this.readWithRequest(adapterId, this.request)
+    if (signal.aborted || this.disposed) return null
+    const authFiles = this.authFiles ?? defaultAuthFiles(this.homeDirectory, 'workbuddy', this.platform, this.environment)
+    const inspection = inspectWorkBuddyAuthFiles(authFiles)
+    if (inspection === 'none') return null
+    if (inspection === 'plaintext') {
+      return this.readWithRequest('workbuddy', this.request)
+    }
+    const raw = await readWorkBuddyBillingViaElectron({
+      authFiles,
+      origins: {
+        cn: uniqueOrigins(this.origins.cn ?? WORKBUDDY_ORIGINS.cn),
+        international: uniqueOrigins(this.origins.international ?? WORKBUDDY_ORIGINS.international),
+      },
+      timeoutMs: this._timeoutMs,
+      homeDirectory: this.homeDirectory,
+      ...(this.electronPath === undefined ? {} : { electronPath: this.electronPath }),
+      platform: this.platform,
+      ...(this.environment === undefined ? {} : { environment: this.environment }),
+      ...(this.runSpawn === undefined ? {} : { spawn: this.runSpawn }),
+      signal,
+    })
+    return raw === null ? null : normalizeWorkBuddyRawBilling(raw)
   }
 
   private async readWithRequest(adapterId: string, request: FetchLike, overrideAuth?: CodeBuddyAuth): Promise<CliSubscriptionUsage | null> {
-    const authFiles = this.authFiles ?? defaultAuthFiles(this.homeDirectory, adapterId)
+    const authFiles = this.authFiles ?? defaultAuthFiles(this.homeDirectory, adapterId, this.platform, this.environment)
     const regions = overrideAuth === undefined
       ? orderRegions(regionsForAdapter(adapterId), authFiles)
       : regionsForAdapter(adapterId).filter((region) => matchesRegion(overrideAuth.domain, region))
@@ -140,10 +270,10 @@ export class CodeBuddySubscriptionService {
 
   /** WorkBuddy 的认证文件是字段加密格式，必须让 daemon 通过 WBIPC 注入认证头。 */
   private async readWorkBuddyViaIpc(): Promise<CliSubscriptionUsage | null> {
-    const authFiles = defaultAuthFiles(this.homeDirectory, 'workbuddy')
+    const authFiles = defaultAuthFiles(this.homeDirectory, 'workbuddy', this.platform, this.environment)
     const auth = readWorkBuddyAuthMetadata(authFiles)
     if (auth === null) return null
-    const ipc = await connectWorkBuddyRequestPipe(this.homeDirectory)
+    const ipc = await connectWorkBuddyRequestPipe(this.homeDirectory, this.environment)
     if (ipc === null) return null
     try {
       return await this.readWithRequest('workbuddy', ipc.fetch, auth)
@@ -193,16 +323,21 @@ function regionsForAdapter(adapterId: string): readonly CodeBuddyRegion[] {
   return []
 }
 
-function defaultAuthFiles(home: string, adapterId: string): readonly string[] {
+function defaultAuthFiles(
+  home: string,
+  adapterId: string,
+  platform: NodeJS.Platform = process.platform,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): readonly string[] {
   if (adapterId === 'workbuddy') {
-    const configRoot = process.env.WORKBUDDY_CONFIG_DIR?.trim() || join(home, '.workbuddy')
-    return resolveWorkBuddyAuthCandidates(home, configRoot, process.platform, process.env)
+    const configRoot = environment.WORKBUDDY_CONFIG_DIR?.trim() || join(home, '.workbuddy')
+    return resolveWorkBuddyAuthCandidates(home, configRoot, platform, environment)
   }
   return [
-    authFileForHome(home),
-    authFileForHome(join(home, '.codebuddy-cn-home')),
-    authFileForHome(join(home, '.codebuddy-international-home')),
-    authFileForHome(join(home, '.workbuddy')),
+    authFileForHome(home, platform),
+    authFileForHome(join(home, '.codebuddy-cn-home'), platform),
+    authFileForHome(join(home, '.codebuddy-international-home'), platform),
+    authFileForHome(join(home, '.workbuddy'), platform),
   ]
 }
 
@@ -218,9 +353,10 @@ function readWorkBuddyAuthMetadata(files: readonly string[]): CodeBuddyAuth | nu
       const encryptedToken = recordValue(auth?.accessToken ?? auth?.access_token)
       if (uid === null || domain === '' || encryptedToken === null) continue
       const enterpriseId = textValue(account?.enterpriseId ?? account?.enterprise_id ?? value.enterpriseId ?? value.enterprise_id)
+      const tenantId = textValue(account?.tenantId ?? account?.tenant_id ?? value.tenantId ?? value.tenant_id)
       const accountName = textValue(account?.nickname ?? account?.email ?? account?.userName ?? account?.name)
       // 令牌只作为类型占位；实际请求由 WorkBuddy daemon 通过 WBIPC 注入。
-      return { accessToken: '', uid, domain, enterpriseId, accountName }
+      return { accessToken: '', uid, domain, enterpriseId, tenantId, accountName }
     } catch {
       // 认证文件缺失或损坏时继续检查其他候选文件。
     }
@@ -228,9 +364,9 @@ function readWorkBuddyAuthMetadata(files: readonly string[]): CodeBuddyAuth | nu
   return null
 }
 
-function authFileForHome(home: string): string {
-  if (process.platform === 'win32') return join(home, 'AppData/Local/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info')
-  if (process.platform === 'darwin') return join(home, 'Library/Application Support/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info')
+function authFileForHome(home: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return join(home, 'AppData/Local/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info')
+  if (platform === 'darwin') return join(home, 'Library/Application Support/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info')
   return join(home, '.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info')
 }
 
@@ -273,8 +409,9 @@ function readCodeBuddyAuth(files: readonly string[], region: CodeBuddyRegion): C
       const domain = (textValue(auth?.domain ?? account?.domain) ?? '').toLowerCase()
       if (!matchesRegion(domain, region)) continue
       const enterpriseId = textValue(account?.enterpriseId ?? account?.enterprise_id ?? value.enterpriseId ?? value.enterprise_id)
+      const tenantId = textValue(account?.tenantId ?? account?.tenant_id ?? value.tenantId ?? value.tenant_id)
       const accountName = textValue(account?.nickname ?? account?.email ?? account?.userName ?? account?.name)
-      return { accessToken, uid, domain, enterpriseId, accountName }
+      return { accessToken, uid, domain, enterpriseId, tenantId, accountName }
     } catch {
       // 认证文件缺失或损坏时继续检查其他隔离根。
     }
@@ -306,7 +443,10 @@ function requestHeaders(origin: string, auth: CodeBuddyAuth, region: CodeBuddyRe
       'X-IDE-Type': 'WorkBuddy',
       'X-IDE-Name': 'WorkBuddy',
     } : {}),
-    ...(auth.enterpriseId === null ? {} : { 'X-Enterprise-Id': auth.enterpriseId }),
+    ...(auth.enterpriseId === null ? {} : {
+      'X-Enterprise-Id': auth.enterpriseId,
+      'X-Tenant-Id': auth.tenantId ?? auth.enterpriseId,
+    }),
   }
 }
 
@@ -558,8 +698,11 @@ const WORKBUDDY_IPC_CALL_TIMEOUT_MS = 12_000
  * WorkBuddy 的认证文件只保存了桌面端可解密的字段，DSH 不能自行解密；
  * 通过 wb.request/http.fetch 请求时由 daemon 注入当前登录态，避免串用 CodeBuddy token。
  */
-async function connectWorkBuddyRequestPipe(home: string): Promise<WorkBuddyIpcClient | null> {
-  const discovery = readWorkBuddyIpcDiscovery(home)
+async function connectWorkBuddyRequestPipe(
+  home: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<WorkBuddyIpcClient | null> {
+  const discovery = readWorkBuddyIpcDiscovery(home, environment)
   if (discovery === null) return null
   const socket = await connectWorkBuddyIpcSocket(discovery)
   if (socket === null) return null
@@ -579,8 +722,11 @@ async function connectWorkBuddyRequestPipe(home: string): Promise<WorkBuddyIpcCl
   }
 }
 
-function readWorkBuddyIpcDiscovery(home: string): WorkBuddyIpcDiscovery | null {
-  const configured = process.env.WORKBUDDY_CONFIG_DIR?.trim()
+function readWorkBuddyIpcDiscovery(
+  home: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): WorkBuddyIpcDiscovery | null {
+  const configured = environment.WORKBUDDY_CONFIG_DIR?.trim()
   const configDirectory = configured || join(home, '.workbuddy')
   try {
     const value = recordValue(JSON.parse(readFileSync(join(configDirectory, 'wbipc/endpoint.json'), 'utf8')))
@@ -812,6 +958,17 @@ function createWorkBuddyIpcFetch(rpc: WorkBuddyIpcRpc, channel: string): FetchLi
       headers: normalizedHeaders,
     })
   }
+}
+
+function normalizeWorkBuddyRawBilling(raw: WorkBuddyBillingRawResult): CliSubscriptionUsage | null {
+  if (raw.enterprise !== null) {
+    const enterprise = normalizeEnterpriseUsage(raw.enterprise)
+    if (enterprise !== null) return buildUsage(raw.origin, enterprise.summary, enterprise.resources, 'workbuddy', raw.accountName)
+  }
+  const summary = normalizeSummary(raw.summary)
+  if (summary === null) return null
+  const resources = mergeResources(summary.resources, normalizePackageAccounts(raw.paid), normalizePackageAccounts(raw.free))
+  return buildUsage(raw.origin, summary, resources, 'workbuddy', raw.accountName)
 }
 
 export { DEFAULT_ORIGINS as CODEBUDDY_BILLING_ORIGINS }

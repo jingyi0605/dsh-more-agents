@@ -53,6 +53,7 @@ import { createArchivedSessionAdapterBackfill } from './archived-session-backfil
 import { CodingNsDshMessageProjector } from './dsh-message-projector.js'
 import { join } from 'node:path'
 import { CommandCodeSubscriptionService } from './command-code-subscription.js'
+import { CodeBuddySubscriptionService } from './codebuddy-subscription.js'
 import { ClaudeCodeSubscriptionService, ProviderSubscriptionService } from './provider-subscription.js'
 import { resolveStateDirectory } from '../state-directory.js'
 import { SubscriptionOverviewService } from './subscription-overview.js'
@@ -180,21 +181,25 @@ export function createCliAdaptersFeature(options: {
       context.resources.add(() => magpieSessionRouting.dispose())
       const antigravitySubscription = new AntigravitySubscriptionService()
       context.resources.add(() => antigravitySubscription.dispose())
+      const codeBuddySubscription = new CodeBuddySubscriptionService()
+      context.resources.add(() => codeBuddySubscription.dispose())
       const claudeUsageCacheFile = context.services.settings !== undefined || options.stateDirectory !== undefined
         ? join(resolveStateDirectory({ explicit: options.stateDirectory }), 'claude-usage-cache.json')
         : undefined
       const claudeCodeSubscription = new ClaudeCodeSubscriptionService({
         ...(claudeUsageCacheFile === undefined ? {} : { cacheFilePath: claudeUsageCacheFile }),
       })
-      // 用量查询超时统一生效；其他读取器随设置重建，AGY 与 Claude Code 保留缓存、在途查询和退避。
+      // 用量查询超时统一生效；其他读取器随设置重建，AGY、Claude Code 与 CodeBuddy/WorkBuddy 保留缓存、在途查询和退避。
       const buildSubscriptions = (settings: CodingNsSettings | undefined): ProviderSubscriptionService => {
         const timeoutMs = normalizeSubscriptionUsageSettings(settings?.subscriptionUsage).timeoutSecs * 1000
         antigravitySubscription.setTimeoutMs(timeoutMs)
+        codeBuddySubscription.setTimeoutMs(timeoutMs)
         claudeCodeSubscription.setTimeoutMs(timeoutMs)
         return new ProviderSubscriptionService({
           commandCode: new CommandCodeSubscriptionService({ timeoutMs }),
           timeoutMs,
           antigravityService: antigravitySubscription,
+          codeBuddyService: codeBuddySubscription,
           claudeCodeService: claudeCodeSubscription,
           zcode: { resolveRuntime: () => resolveZCodeDesktopRuntime(zcodeInstallDirectory) },
         })
@@ -339,12 +344,21 @@ export function createCliAdaptersFeature(options: {
         }
         sessionLocality.set(sessionId, localRequest)
       }
+      let lastWorkBuddySucceededKey: string | null = null
       const workbuddyDriver = new WorkBuddyCliDriver({
         shouldOpenBrowser: (sessionId) => {
           if (getPeerWorkspaceBridge()?.getSessionMeta(sessionId) !== undefined) return false
           const recorded = sessionLocality.get(sessionId)
           if (recorded !== undefined) return recorded
           return isDesktopHost
+        },
+        onWorkBuddyLoginState: (state) => {
+          if (state.status !== 'succeeded') return
+          const key = `${state.sessionId}|${state.startedAt ?? ''}|${state.updatedAt}`
+          if (lastWorkBuddySucceededKey === key) return
+          lastWorkBuddySucceededKey = key
+          codeBuddySubscription.invalidateWorkBuddy()
+          subscriptionOverview.invalidate()
         },
       })
       if (options.registry !== undefined) context.resources.add(() => workbuddyDriver.dispose())
