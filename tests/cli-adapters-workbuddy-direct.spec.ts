@@ -192,6 +192,7 @@ test('WorkBuddy 默认直接启动同安装 Electron，无桌面 sidecar 也能�
     assert.equal(launch.options.env?.ELECTRON_RUN_AS_NODE, '1')
     assert.equal(launch.options.env?.WORKBUDDY_CONFIG_DIR, f.configRoot)
     assert.equal(launch.options.env?.CODEBUDDY_CONFIG_DIR, f.configRoot)
+    assert.equal(launch.options.env?.CODEBUDDY_AUTH_FILE_PATH, process.env.CODEBUDDY_AUTH_FILE_PATH)
   }
   assert.equal(acp.requests.filter((request) => request.method === 'session/new').length, 1)
   assert.equal(acp.requests.find((request) => request.method === 'session/load')?.params?.sessionId, 'native-workbuddy-session')
@@ -224,14 +225,18 @@ test('WorkBuddy 直连模式的精简包保持 stdio 并完成原生服务就绪
 
 test('WorkBuddy 同时包含多套 bundle 时优先使用桌面专属精简入口', async (t) => {
   const f = fixture(t, true)
+  const desktopAuth = join(f.configRoot, 'auth', 'workbuddy-desktop.info')
+  mkdirSync(dirname(desktopAuth), { recursive: true })
+  writeFileSync(desktopAuth, '{}')
   writeFileSync(join(dirname(dirname(f.entry)), 'dist/codebuddy-headless.js'), '')
   const acp = acpHarness()
   const driver = new WorkBuddyCliDriver({
     platform: 'win32', commandPath: f.entry, configRoot: f.configRoot,
-    environment: { WORKBUDDY_ELECTRON_PATH: '' }, spawnSync: detected, spawn: acp.run,
+    environment: { WORKBUDDY_ELECTRON_PATH: '', CODEBUDDY_AUTH_FILE_PATH: '' }, spawnSync: detected, spawn: acp.run,
   })
   t.after(() => driver.dispose())
   for await (const event of driver.executeTurn({ sessionId: 'bundles', messages: [], prompt: 'first' })) void event
+  assert.equal(acp.launches[0]?.options.env?.CODEBUDDY_AUTH_FILE_PATH, desktopAuth)
   assert.equal(acp.launches[0]?.options.env?.CODEBUDDY_FORCE_LITE_WB_BUNDLE, '1')
   assert.ok(acp.launches[0]?.args.includes('--serve'))
 })

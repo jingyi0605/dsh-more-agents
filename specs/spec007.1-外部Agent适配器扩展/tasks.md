@@ -335,6 +335,7 @@
   - 结果：`agy models` 改用异步子进程；Host 启动后按驱动声明后台预热模型目录；静态回退目录按短周期重试，避免错误缓存真实模型列表。
   - 验证：Antigravity 驱动真实模型目录回放返回 8 个模型；`pnpm test`（1079 项通过）。
 - [x] 4.7 WorkBuddy 默认直接启动内置 ACP CLI（2026-11-05）
+  - 2027-01-01 兼容性补充（DONE）：WorkBuddy 5.13.2 / CLI 2.185.0 直连日志显示 CLI 读到 CodeBuddyExtension 旧登录文件并返回 401。配置根存在 `auth/workbuddy-desktop.info` 时通过 `CODEBUDDY_AUTH_FILE_PATH` 指向该文件，保留显式路径和旧版默认行为。直连与 Windows 源码测试 29 通过、2 项 macOS 跳过，类型、版本与能力检查通过。Stage0（DSH 0.4.0-rc.2，17891）真实会话经 `codingns-cli-workbuddy` 使用 `hy4.1-flash` 发送“只回复数字 1”，收到正文“1”，终态 completed。日志确认读取新路径，启动时另有一次瞬时刷新告警，未验证凭证过期后的自动续期。原生登录跳转后 HTTP 200，用户已确认验收通过。Stage0 已关闭，隔离环境已清理。
   - 结果：每轮启动同安装 Electron 与内置 CLI，通过 stdio ACP 创建或恢复原生会话；不再默认依赖桌面 sidecar 或桌面首条消息。旧 sidecar 仅保留为显式兼容选项。
   - 认证：使用 WorkBuddy 原有登录态；字段加密初始化在原生子进程内完成，Host 不接收密钥或登录令牌。配置根保持 `.workbuddy`，不继承独立 CodeBuddy 的 `CODEBUDDY_CONFIG_DIR`。
   - 版本差异：本机 WorkBuddy 5.9.3.0 / CLI 2.165.0 同时携带多套 bundle；full/headless 的 `required` / `mode` 与 lite 的 `fields` / `policy` 认证协议不同。存在 `codebuddy-lite-wb.mjs` 时优先使用它，并完成原生 `session.ready` 握手；仅监听本机随机端口，使用随机网关密码。
