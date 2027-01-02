@@ -81,9 +81,18 @@ export class MagpieManagementService {
   private snapshotCache: { readonly state: MagpieWebManagementState; readonly loadedAt: number } | undefined
   private snapshotRefresh: Promise<MagpieWebManagementState> | undefined
   private readonly providerLogoCache = new Map<string, string | null>()
+  private cacheGeneration = 0
   constructor(options: MagpieManagementServiceOptions = {}) {
     this.webApi = options.webApi
     this.now = options.now ?? Date.now
+  }
+
+  /** Clear cached management snapshots and provider logos after switching Magpie executables. */
+  invalidateCache(): void {
+    this.cacheGeneration += 1
+    this.snapshotCache = undefined
+    this.snapshotRefresh = undefined
+    this.providerLogoCache.clear()
   }
 
   async readSnapshot(signal?: AbortSignal): Promise<MagpieManagementSnapshot> {
@@ -93,8 +102,9 @@ export class MagpieManagementService {
       this.refreshSnapshot()
       return cached.state.snapshot
     }
+    const generation = this.cacheGeneration
     const state = await this.readWebState(signal)
-    this.remember(state)
+    this.remember(state, generation)
     return state.snapshot
   }
 
@@ -143,11 +153,12 @@ export class MagpieManagementService {
         })
       }
 
+      const generation = this.cacheGeneration
       const after = await this.readWebState(signal)
       const savedId = newId ?? update.id
       const saved = after.snapshot.providers.find(item => item.id === savedId)
       const savedRaw = after.rawProviders?.find(item => item.id === savedId)
-      this.remember(after)
+      this.remember(after, generation)
       if (saved === undefined || savedRaw === undefined || !providerUpdateMatches(update, saved)
         || !providerRecordMatchesUpdate(currentRecord, update, saved)
         || providerConfigFingerprint(savedRaw) !== protectedBefore
@@ -177,10 +188,11 @@ export class MagpieManagementService {
       await this.requestApi('/api/groups/save', {
         method: 'POST', body: groupSavePayload(current, currentRecord, update), ...signalOption(signal),
       })
+      const generation = this.cacheGeneration
       const after = await this.readWebState(signal)
       const saved = after.snapshot.groups.find(item => item.id === update.id)
       const savedRaw = after.rawGroups?.find(item => normalizeGroupId(item.id) === update.id)
-      this.remember(after)
+      this.remember(after, generation)
       if (saved === undefined || savedRaw === undefined || !groupUpdateMatches(update, saved)
         || groupConfigFingerprint(savedRaw) !== protectedBefore
         || !otherGroupsUnchanged(before.rawGroups ?? [], after.rawGroups ?? [], update.id)) {
@@ -207,9 +219,10 @@ export class MagpieManagementService {
       await this.requestApi(`/api/login/${update.on ? 'on' : 'off'}`, {
         method: 'POST', body: { Agent: update.agent, User: update.user }, ...signalOption(signal),
       })
+      const generation = this.cacheGeneration
       const after = await this.readWebState(signal)
       const saved = findAccount(after.snapshot.accounts, update.agent, update.user)
-      this.remember(after)
+      this.remember(after, generation)
       if (after.snapshot.accountStatus !== 'available' || saved?.on !== update.on
         || !otherAccountsUnchanged(before.snapshot.accounts, after.snapshot.accounts, update.agent, update.user)) {
         throw new Error('Magpie account change could not be verified after saving')
@@ -268,14 +281,16 @@ export class MagpieManagementService {
 
   private refreshSnapshot(): void {
     if (this.snapshotRefresh !== undefined) return
+    const generation = this.cacheGeneration
     const refresh = this.readWebState()
     this.snapshotRefresh = refresh
-    void refresh.then((state) => this.remember(state), () => undefined).finally(() => {
-      if (this.snapshotRefresh === refresh) this.snapshotRefresh = undefined
+    void refresh.then((state) => this.remember(state, generation), () => undefined).finally(() => {
+      if (this.cacheGeneration === generation && this.snapshotRefresh === refresh) this.snapshotRefresh = undefined
     })
   }
 
-  private remember(state: MagpieWebManagementState): void {
+  private remember(state: MagpieWebManagementState, generation: number): void {
+    if (generation !== this.cacheGeneration) return
     this.snapshotCache = { state, loadedAt: this.now() }
   }
 
@@ -311,11 +326,12 @@ export class MagpieManagementService {
       .map(record => record.icon)
       .filter((icon): icon is string => icon !== undefined))].slice(0, MAX_PROVIDER_ICON_FETCHES)
     if (icons.length === 0) return records
+    const generation = this.cacheGeneration
     const logos = new Map<string, string | null>()
     await Promise.all(icons.map(async (icon) => {
       const cached = this.providerLogoCache.get(icon)
       const logo = cached === undefined ? await this.readProviderLogoDataUrl(icon, signal) : cached
-      if (cached === undefined) this.providerLogoCache.set(icon, logo)
+      if (cached === undefined && this.cacheGeneration === generation) this.providerLogoCache.set(icon, logo)
       logos.set(icon, logo)
     }))
     return records.map((record) => {

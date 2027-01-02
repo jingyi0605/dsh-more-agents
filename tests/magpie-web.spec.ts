@@ -10,11 +10,13 @@ import type { ChildProcess } from 'node:child_process'
 import { FeatureRegistry } from '../src/features/registry.js'
 import { createCliAdaptersFeature } from '../src/host/cli-adapters/feature.js'
 import { MagpieManagementService } from '../src/host/cli-adapters/magpie-management.js'
+import { MagpieUpdateService } from '../src/host/cli-adapters/magpie-update.js'
 import { MagpieUsageService } from '../src/host/cli-adapters/magpie-usage.js'
 import { CodingNsCliAdapterRegistry } from '../src/host/cli-adapters/registry.js'
 import { CodingNsRpcTable } from '../src/host/rpc-table.js'
 import { DEFAULT_CODINGNS_SETTINGS } from '../src/shared/contracts/config.js'
-import { MagpieWebService } from '../src/host/cli-adapters/magpie-web.js'
+import { MagpieWebService, normalizeMagpieCommandKey } from '../src/host/cli-adapters/magpie-web.js'
+import { WINDOWS } from '../src/host/cli-adapters/process-utils.js'
 
 test('Magpie Web starts on a loopback ephemeral port, authenticates, and stops only its owned child', async () => {
   const calls: Array<{ url: URL; method: string; cookie: string | null }> = []
@@ -652,4 +654,468 @@ test('installed Magpie Web API end-to-end in a temporary isolated profile', { sk
     await assert.rejects(web.requestJson('/api/providers'), /disposed/u)
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('MagpieWebService restarts when startupCommand changes and skips restart for the same normalized path', async () => {
+  assert.equal(
+    normalizeMagpieCommandKey('D:\\Program Files\\magpie\\magpie.exe', true),
+    normalizeMagpieCommandKey('d:/program files/magpie/./magpie.exe', true),
+  )
+  assert.notEqual(
+    normalizeMagpieCommandKey('/opt/Magpie/magpie', false),
+    normalizeMagpieCommandKey('/opt/magpie/magpie', false),
+  )
+
+  const key = '0123456789abcdef'
+  const commandA = WINDOWS ? 'D:\\Program Files\\magpie-a\\magpie.exe' : '/mock/magpie-a'
+  const commandAEq = WINDOWS ? 'd:/program files/magpie-a/./magpie.exe' : '/mock/./magpie-a'
+  const commandB = WINDOWS ? 'D:\\Program Files\\magpie-b\\magpie.exe' : '/mock/magpie-b'
+  let currentCommand: string | null = commandA
+  const events: string[] = []
+  const spawned: Array<{ command: string; child: ReturnType<typeof createMockWebChild>; port: string }> = []
+  let nextPort = 54401
+
+  const service = new MagpieWebService({
+    webKey: key,
+    startupCommand: () => currentCommand,
+    resolveCommand: async () => { throw new Error('resolveCommand must not run when startupCommand is set') },
+    spawn: ((command) => {
+      const child = createMockWebChild()
+      const originalKill = child.kill
+      child.kill = (() => {
+        events.push(`kill:${command}`)
+        return originalKill()
+      }) as ChildProcess['kill']
+      const port = String(nextPort++)
+      events.push(`spawn:${command}`)
+      spawned.push({ command: String(command), child, port })
+      queueMicrotask(() => child.stdout.write(`magpie web on http://127.0.0.1:${port}/\n`))
+      return child
+    }) as typeof import('node:child_process').spawn,
+    fetch: (async (input, init) => {
+      const url = new URL(String(input))
+      const entry = spawned.find(item => item.port === url.port)
+      if (entry === undefined) throw connectionFailure(url.port)
+      if (url.pathname === '/') return mockWebLogin(url.port, key)
+      assert.equal(new Headers(init?.headers).get('cookie'), `magpie_web_${url.port}=${key}`)
+      if (url.pathname === '/api/providers') return Response.json({ providers: [] })
+      return Response.json({ command: entry.command })
+    }) as typeof fetch,
+  })
+
+  try {
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: commandA })
+    assert.equal(spawned.length, 1)
+
+    // Equivalent path (Windows casing/separators or POSIX dot segment) must not restart.
+    currentCommand = commandAEq
+    await service.start()
+    assert.equal(spawned.length, 1)
+    assert.equal(spawned[0]!.child.exitCode, null)
+
+    // Switching A -> B inside requestJson stops A before spawning B and returns B's response.
+    currentCommand = commandB
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: commandB })
+    assert.deepEqual(events, [
+      `spawn:${commandA}`,
+      `kill:${commandA}`,
+      `spawn:${commandB}`,
+    ])
+    assert.equal(spawned[0]!.child.exitCode, 0)
+    assert.equal(spawned[1]!.child.exitCode, null)
+
+    // Clearing startupCommand stops B instead of silently keeping the stale process.
+    currentCommand = null
+    await assert.rejects(service.start(), /resolveCommand must not run/u)
+    assert.equal(spawned[1]!.child.exitCode, 0)
+  } finally {
+    await service.dispose()
+  }
+})
+
+test('MagpieWebService converges rapid command switches during startup and disposal without leaking children', async () => {
+  const key = '0123456789abcdef'
+  let currentCommand = '/mock/magpie-a'
+  const children: Array<{ command: string; child: ReturnType<typeof createMockWebChild>; port: string }> = []
+  const events: string[] = []
+  let nextPort = 54501
+  let holdAKill: (() => void) | undefined
+
+  const service = new MagpieWebService({
+    webKey: key,
+    startupCommand: () => currentCommand,
+    spawn: ((command) => {
+      const child = createMockWebChild()
+      const port = String(nextPort++)
+      events.push(`spawn:${command}`)
+      if (command === '/mock/magpie-a') {
+        child.kill = (() => {
+          events.push('kill-start:/mock/magpie-a')
+          holdAKill = () => {
+            events.push('kill-done:/mock/magpie-a')
+            child.exitCode = 0
+            queueMicrotask(() => child.emit('exit', 0, null))
+          }
+          return true
+        }) as ChildProcess['kill']
+      } else {
+        const originalKill = child.kill
+        child.kill = (() => {
+          events.push(`kill:${command}`)
+          return originalKill()
+        }) as ChildProcess['kill']
+      }
+      children.push({ command: String(command), child, port })
+      if (command !== '/mock/magpie-d') {
+        queueMicrotask(() => child.stdout.write(`magpie web on http://127.0.0.1:${port}/\n`))
+      }
+      return child
+    }) as typeof import('node:child_process').spawn,
+    fetch: (async (input) => {
+      const url = new URL(String(input))
+      const entry = children.find(item => item.port === url.port)
+      if (entry === undefined) throw connectionFailure(url.port)
+      if (url.pathname === '/') return mockWebLogin(url.port, key)
+      if (url.pathname === '/api/providers') return Response.json({ providers: [] })
+      return Response.json({ command: entry.command })
+    }) as typeof fetch,
+  })
+
+  try {
+    await service.start()
+    assert.equal(children.length, 1)
+
+    // Switch A -> B while A takes time to exit, then immediately switch B -> C.
+    currentCommand = '/mock/magpie-b'
+    const switchToB = service.start()
+    await new Promise(resolve => setImmediate(resolve))
+    currentCommand = '/mock/magpie-c'
+    const switchToC = service.start()
+    assert.ok(holdAKill, 'child A kill must be initiated immediately')
+    holdAKill()
+
+    await assert.rejects(switchToB, /cancelled/u)
+    await switchToC
+    assert.deepEqual(events, [
+      'spawn:/mock/magpie-a',
+      'kill-start:/mock/magpie-a',
+      'kill-done:/mock/magpie-a',
+      'spawn:/mock/magpie-c',
+    ], 'B is never spawned and A exits before C spawns')
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: '/mock/magpie-c' })
+
+    // Switch to slow D and dispose while D is still starting: D must be stopped.
+    currentCommand = '/mock/magpie-d'
+    const switchToD = service.start()
+    await new Promise(resolve => setImmediate(resolve))
+    await service.dispose()
+    await assert.rejects(switchToD, /cancelled|stopped/u)
+    assert.ok(children.every(item => item.child.exitCode === 0), 'no child process may remain alive after dispose')
+    await assert.rejects(service.start(), /disposed/u)
+  } finally {
+    await service.dispose()
+  }
+})
+
+test('switching or resetting Magpie command in feature restarts Web, clears caches, ignores invalid overrides, and stops on-demand Web when disabled', async (t) => {
+  const pathA = WINDOWS ? 'D:\\Magpie\\a\\magpie.exe' : '/mock/magpie-a'
+  const pathAEq = WINDOWS ? 'd:/magpie/a/./magpie.exe' : '/mock/./magpie-a'
+  const pathB = WINDOWS ? 'D:\\Magpie\\b\\magpie.exe' : '/mock/magpie-b'
+  const pathC = WINDOWS ? 'D:\\Magpie\\c\\magpie.exe' : '/mock/magpie-c'
+  const invalidPath = WINDOWS ? 'D:\\Magpie\\missing\\magpie.exe' : '/mock/magpie-missing'
+
+  let savedCommand: string | null = pathA
+  const webEvents: string[] = []
+  let activeWebCommand: string | null = null
+  const usageInvalidations: number[] = []
+  const managementInvalidations: number[] = []
+  let autoCommand: string | null = pathC
+
+  const fakeWeb = {
+    async start() {
+      const target = getStartupCommand()
+      if (normalizeMagpieCommandKey(activeWebCommand) !== normalizeMagpieCommandKey(target)) {
+        if (activeWebCommand !== null) webEvents.push(`stop:${activeWebCommand}`)
+        activeWebCommand = target
+        webEvents.push(`start:${target}`)
+      }
+    },
+    async stop() {
+      if (activeWebCommand !== null) {
+        webEvents.push(`stop:${activeWebCommand}`)
+        activeWebCommand = null
+      }
+    },
+    async dispose() { await this.stop() },
+    async requestJson() { return {} },
+  } as unknown as MagpieWebService
+
+  let getStartupCommand: () => string | null = () => savedCommand
+  let createdWeb: MagpieWebService | undefined
+  t.mock.method(MagpieWebService.prototype, 'start', async function (this: MagpieWebService) {
+    createdWeb = this
+    getStartupCommand = (this as unknown as { startupCommand: () => string | null }).startupCommand
+    return fakeWeb.start()
+  })
+  t.mock.method(MagpieWebService.prototype, 'stop', async function (this: MagpieWebService) {
+    createdWeb = this
+    return fakeWeb.stop()
+  })
+  t.mock.method(MagpieWebService.prototype, 'dispose', async function (this: MagpieWebService) {
+    return fakeWeb.dispose()
+  })
+
+  let magpieEnabled = true
+  const rpc = new CodingNsRpcTable()
+  const registry = new FeatureRegistry({
+    rpc,
+    settings: {
+      get: () => ({ ...DEFAULT_CODINGNS_SETTINGS, modules: { magpieManagement: magpieEnabled } }),
+      watch: () => () => undefined,
+    },
+  } as never)
+
+  const usageService = new MagpieUsageService({ webApi: fakeWeb })
+  const origUsageInvalidate = usageService.invalidateCache.bind(usageService)
+  usageService.invalidateCache = () => { usageInvalidations.push(1); origUsageInvalidate() }
+
+  const managementService = new MagpieManagementService({ webApi: fakeWeb })
+  const origMgmtInvalidate = managementService.invalidateCache.bind(managementService)
+  managementService.invalidateCache = () => { managementInvalidations.push(1); origMgmtInvalidate() }
+
+  registry.register(createCliAdaptersFeature({
+    registry: new CodingNsCliAdapterRegistry([]),
+    magpieUsage: usageService,
+    magpieManagement: managementService,
+    magpieCommandStore: {
+      read: async () => savedCommand,
+      write: async (value) => { savedCommand = value },
+    },
+    magpieDetectionOptions: {
+      platform: WINDOWS ? 'win32' : 'linux',
+      environment: {},
+      pathEntries: () => '',
+      resolvePath: async () => autoCommand,
+      listDirectory: async () => [],
+      isExecutable: async (path) => path === pathA || path === pathAEq || path === pathB || path === pathC,
+      runVersion: async (path) => {
+        if (path === invalidPath) return null
+        return { status: 0, stdout: 'magpie 0.1.1476', stderr: '', timedOut: false }
+      },
+    },
+  }))
+
+  await registry.start('cliAdapters')
+  t.after(() => registry.disable('cliAdapters'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(createdWeb)
+  assert.deepEqual(webEvents, [`start:${pathA}`])
+
+  const probe = rpc.resolve('magpie/management/detection')!
+  const detect = (payload: Record<string, unknown>) => probe.handler(probe.action, payload)
+
+  // Re-detecting the same path (including equivalent Windows casing/separators) must not restart or invalidate caches.
+  await detect({ force: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(webEvents, [`start:${pathA}`])
+  assert.equal(savedCommand, pathA)
+  assert.equal(usageInvalidations.length, 0)
+  assert.equal(managementInvalidations.length, 0)
+
+  await detect({ commandPath: pathAEq, force: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(webEvents, [`start:${pathA}`])
+  assert.equal(usageInvalidations.length, 0)
+  assert.equal(managementInvalidations.length, 0)
+
+  // Invalid manual override must keep saved path, active Web, and caches intact.
+  const commandBeforeInvalid = savedCommand
+  const failed = await detect({ commandPath: invalidPath, force: true }) as { installed: boolean }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(failed.installed, false)
+  assert.equal(savedCommand, commandBeforeInvalid)
+  assert.deepEqual(webEvents, [`start:${pathA}`])
+  assert.equal(usageInvalidations.length, 0)
+  assert.equal(managementInvalidations.length, 0)
+
+  // Valid switch A -> B invalidates caches and restarts Web onto B.
+  await detect({ commandPath: pathB, force: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(savedCommand, pathB)
+  assert.deepEqual(webEvents, [`start:${pathA}`, `stop:${pathA}`, `start:${pathB}`])
+  assert.equal(usageInvalidations.length, 1)
+  assert.equal(managementInvalidations.length, 1)
+
+  // Reset hitting automatic path C invalidates caches and switches Web onto C.
+  await detect({ resetCommand: true, force: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(savedCommand, null)
+  assert.deepEqual(webEvents, [`start:${pathA}`, `stop:${pathA}`, `start:${pathB}`, `stop:${pathB}`, `start:${pathC}`])
+  assert.equal(usageInvalidations.length, 2)
+  assert.equal(managementInvalidations.length, 2)
+
+  // When magpieManagement is disabled, switching path stops an on-demand Web process instead of leaving the old one running.
+  magpieEnabled = false
+  autoCommand = null
+  await detect({ commandPath: pathA, force: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(activeWebCommand, null)
+  assert.equal(webEvents.at(-1), `stop:${pathC}`)
+  assert.equal(usageInvalidations.length, 3)
+  assert.equal(managementInvalidations.length, 3)
+})
+
+test('MagpieWebService reuses a resolveCommand fallback child and only restarts when leaving a configured command', async () => {
+  const key = '0123456789abcdef'
+  const pathA = WINDOWS ? 'D:\\Program Files\\magpie-a\\magpie.exe' : '/mock/magpie-a'
+  const pathB = WINDOWS ? 'D:\\Program Files\\magpie-b\\magpie.exe' : '/mock/magpie-b'
+  const pathBEq = WINDOWS ? 'd:/program files/magpie-b/./magpie.exe' : '/mock/./magpie-b'
+  let currentCommand: string | null = null
+  let resolveCalls = 0
+  let nextPort = 54601
+  const events: string[] = []
+  const spawned: Array<{ command: string; child: ReturnType<typeof createMockWebChild>; port: string }> = []
+
+  const service = new MagpieWebService({
+    webKey: key,
+    startupCommand: () => currentCommand,
+    resolveCommand: async () => {
+      resolveCalls += 1
+      return pathB
+    },
+    spawn: ((command) => {
+      const child = createMockWebChild()
+      const originalKill = child.kill
+      child.kill = (() => {
+        events.push(`kill:${command}`)
+        return originalKill()
+      }) as ChildProcess['kill']
+      const port = String(nextPort++)
+      events.push(`spawn:${command}`)
+      spawned.push({ command: String(command), child, port })
+      queueMicrotask(() => child.stdout.write(`magpie web on http://127.0.0.1:${port}/\n`))
+      return child
+    }) as typeof import('node:child_process').spawn,
+    fetch: (async (input) => {
+      const url = new URL(String(input))
+      const entry = spawned.find(item => item.port === url.port)
+      if (entry === undefined) throw connectionFailure(url.port)
+      if (url.pathname === '/') return mockWebLogin(url.port, key)
+      if (url.pathname === '/api/providers') return Response.json({ providers: [] })
+      return Response.json({ command: entry.command })
+    }) as typeof fetch,
+  })
+
+  try {
+    // 1. startupCommand === null falls back to resolveCommand() once; subsequent calls must not restart.
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathB })
+    await service.start()
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathB })
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathB })
+    assert.equal(resolveCalls, 1)
+    assert.deepEqual(events, [`spawn:${pathB}`])
+
+    // 2. Switching startupCommand from null to the equivalent resolved path B must not restart.
+    currentCommand = pathBEq
+    await service.start()
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathB })
+    assert.deepEqual(events, [`spawn:${pathB}`])
+
+    // 3. Switching to explicit path A restarts onto A; clearing back to null stops A and falls back to B once.
+    currentCommand = pathA
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathA })
+    currentCommand = null
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathB })
+    await service.start()
+    assert.deepEqual(await service.requestJson('/api/settings'), { command: pathB })
+    assert.equal(resolveCalls, 2)
+    assert.deepEqual(events, [
+      `spawn:${pathB}`,
+      `kill:${pathB}`,
+      `spawn:${pathA}`,
+      `kill:${pathA}`,
+      `spawn:${pathB}`,
+    ])
+  } finally {
+    await service.dispose()
+  }
+})
+
+test('enabling magpieManagement after initial miss syncs command, version, and invalidates caches', async (t) => {
+  const pathC = WINDOWS ? 'D:\\Magpie\\c\\magpie.exe' : '/mock/magpie-c'
+  let available = false
+  let settings = { ...DEFAULT_CODINGNS_SETTINGS, modules: { magpieManagement: false } }
+  const listeners = new Set<(next: typeof settings, previous: typeof settings) => void>()
+  const starts: Array<string | null> = []
+  let usageInvalidations = 0
+  let managementInvalidations = 0
+  let observedVersion: string | null = null
+
+  t.mock.method(MagpieWebService.prototype, 'start', async function (this: MagpieWebService) {
+    starts.push((this as unknown as { startupCommand: () => string | null }).startupCommand())
+  })
+  t.mock.method(MagpieWebService.prototype, 'requestJson', async () => ({ state: 'latest', current: '0.1.1500' }))
+  t.mock.method(MagpieUpdateService.prototype, 'startBackgroundChecks', () => {})
+
+  const fakeWeb = {
+    async requestJson() {
+      return { state: 'latest', current: '0.1.1500' }
+    },
+  } as unknown as MagpieWebService
+  const usageService = new MagpieUsageService({ webApi: fakeWeb })
+  const origUsageInvalidate = usageService.invalidateCache.bind(usageService)
+  usageService.invalidateCache = () => { usageInvalidations += 1; origUsageInvalidate() }
+  const managementService = new MagpieManagementService({ webApi: fakeWeb })
+  const origMgmtInvalidate = managementService.invalidateCache.bind(managementService)
+  managementService.invalidateCache = () => { managementInvalidations += 1; origMgmtInvalidate() }
+
+  const rpc = new CodingNsRpcTable()
+  const registry = new FeatureRegistry({
+    rpc,
+    settings: {
+      get: () => settings,
+      watch: (listener: (next: typeof settings, previous: typeof settings) => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    },
+  } as never)
+
+  registry.register(createCliAdaptersFeature({
+    registry: new CodingNsCliAdapterRegistry([]),
+    magpieUsage: usageService,
+    magpieManagement: managementService,
+    magpieCommandStore: { read: async () => null, write: async () => undefined },
+    magpieDetectionOptions: {
+      platform: WINDOWS ? 'win32' : 'linux',
+      environment: {},
+      pathEntries: () => '',
+      resolvePath: async () => available ? pathC : null,
+      listDirectory: async () => [],
+      isExecutable: async (path) => available && path === pathC,
+      runVersion: async (path) => available && path === pathC
+        ? { status: 0, stdout: 'magpie 0.1.1500', stderr: '', timedOut: false }
+        : null,
+    },
+  }))
+
+  await registry.start('cliAdapters')
+  t.after(() => registry.disable('cliAdapters'))
+  assert.deepEqual(starts, [])
+
+  // Magpie becomes installed after startup; toggling the module on must populate command & version and invalidate caches.
+  available = true
+  const previous = settings
+  settings = { ...settings, modules: { magpieManagement: true } }
+  for (const listener of listeners) listener(settings, previous)
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts, [pathC])
+  assert.equal(usageInvalidations, 1)
+  assert.equal(managementInvalidations, 1)
+
+  const updateStatus = rpc.resolve('magpie/update/status')!
+  const result = await updateStatus.handler(updateStatus.action, {}) as { current: string }
+  observedVersion = result.current
+  assert.equal(observedVersion, '0.1.1500')
 })

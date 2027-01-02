@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
-import { MagpieUsageService, magpieAgentForAdapter, parseMagpieCliVersion, parseMagpieModelMetadata, parseMagpieModelOutput, parseMagpieQuotaCards, parseMagpieQuotas } from '../src/host/cli-adapters/magpie-usage.js'
+import { MagpieUsageService, magpieAgentForAdapter, parseMagpieCliVersion, parseMagpieModelMetadata, parseMagpieModelOutput, parseMagpieQuotaCards, parseMagpieQuotas, runMagpieCommand } from '../src/host/cli-adapters/magpie-usage.js'
+import { MagpieManagementService } from '../src/host/cli-adapters/magpie-management.js'
+import { WINDOWS } from '../src/host/cli-adapters/process-utils.js'
 import { CodingNsCliAdapterRegistry } from '../src/host/cli-adapters/registry.js'
 import { MagpieRouteRequests, SUBSCRIPTION_RESPONSIVE_CSS, calculateMagpiePopoverPlacement, registerSubscriptionSlot, retainMagpieAfterRouteRefresh } from '../src/client/subscription-slot.js'
 import { resolveCodingNsTranslator } from '../src/client/locale.js'
@@ -3223,4 +3225,219 @@ test('agy-cli 的池化窗口在 parseMagpieQuotas 与 parseMagpieQuotaCards 中
       { name: 'GPT-OSS', usedPercent: 5 },
     ],
   )
+})
+
+test('MagpieUsageService uses startupCommand for CLI subcommands, falls back to resolveCommand, and invalidates caches on switch', async () => {
+  const pathA = WINDOWS ? 'D:\\Program Files\\magpie-a\\magpie.exe' : '/mock/magpie-a'
+  const pathB = WINDOWS ? 'D:\\Program Files\\magpie-b\\magpie.exe' : '/mock/magpie-b'
+  const pathFallback = WINDOWS ? 'C:\\path\\magpie.exe' : '/usr/local/bin/magpie'
+  let currentCommand: string | null = pathA
+  let nowMs = 1_000
+  let resolveCalls = 0
+  let dashboardCalls = 0
+  const cliCalls: Array<{ command: string; args: readonly string[] }> = []
+  const modelOutput = (model: string) => [
+    `  ${model}  ${model}`,
+    '  claude is shown every provider\'s models',
+    '  http://127.0.0.1:3425/v1',
+  ].join('\n')
+
+  const service = new MagpieUsageService({
+    now: () => nowMs,
+    startupCommand: () => currentCommand,
+    resolveCommand: async () => {
+      resolveCalls += 1
+      return pathFallback
+    },
+    runCommand: async (command, args) => {
+      cliCalls.push({ command, args })
+      if (args[0] === '--version') {
+        return command === pathA
+          ? { status: 0, stdout: 'magpie 0.1.1000\n' }
+          : { status: 0, stdout: 'magpie 0.1.1500\n' }
+      }
+      if (args[0] === 'models') {
+        return {
+          status: 0,
+          stdout: command === pathB
+            ? modelOutput('prov-b/model-b')
+            : modelOutput('prov-fallback/model-f'),
+        }
+      }
+      return null
+    },
+    webApi: {
+      async requestJson(path) {
+        if (path.startsWith('/api/usage?')) {
+          dashboardCalls += 1
+          return { calls: dashboardCalls, input: 10, output: 5 }
+        }
+        if (path === '/api/usage/quotas') return []
+        if (path === '/api/settings') return {}
+        if (path.startsWith('/api/usage/quotas/history')) return []
+        if (path === '/api/providers') return { providers: [] }
+        return {}
+      },
+    },
+  })
+
+  // First call hits unsupported pathA; resolveCommand (PATH) must not be consulted.
+  assert.equal(await service.readModelMetadata('claude-code', 'prov-b/model-b'), null)
+  assert.equal(resolveCalls, 0)
+  assert.deepEqual(cliCalls.map(call => [call.command, call.args.join(' ')]), [
+    [pathA, '--version'],
+    [pathA, 'models claude'],
+  ])
+  await service.readDashboard('today')
+  assert.equal(dashboardCalls, 1)
+
+  // Still inside TTL for pathA: switching to pathB must invalidate versionCheck/catalogs/dashboardCache immediately.
+  nowMs += 100
+  currentCommand = pathB
+  cliCalls.length = 0
+  await service.readModelMetadata('claude-code', 'prov-b/model-b')
+  assert.equal(resolveCalls, 0)
+  assert.deepEqual(cliCalls.map(call => [call.command, call.args.join(' ')]), [
+    [pathB, '--version'],
+    [pathB, 'models claude'],
+  ])
+  await service.readDashboard('today')
+  assert.equal(dashboardCalls, 2, 'dashboard cache must be invalidated after command switch')
+
+  // Unsetting startupCommand falls back to resolveCommand (PATH).
+  currentCommand = null
+  cliCalls.length = 0
+  await service.readModelMetadata('claude-code', 'prov-fallback/model-f')
+  assert.equal(resolveCalls, 2)
+  assert.deepEqual(cliCalls.map(call => [call.command, call.args.join(' ')]), [
+    [pathFallback, '--version'],
+    [pathFallback, 'models claude'],
+  ])
+})
+
+test('MagpieUsageService and MagpieManagementService invalidateCache discard in-flight stale loads', async () => {
+  let resolveUsage!: (value: unknown) => void
+  let usageCall = 0
+  const usage = new MagpieUsageService({
+    webApi: {
+      async requestJson(path) {
+        if (path.startsWith('/api/usage?')) {
+          usageCall += 1
+          if (usageCall === 1) return new Promise(resolve => { resolveUsage = resolve })
+          return { calls: 99, input: 100, output: 50 }
+        }
+        if (path === '/api/usage/quotas') return []
+        if (path === '/api/settings') return {}
+        if (path.startsWith('/api/usage/quotas/history')) return []
+        return {}
+      },
+    },
+  })
+
+  const firstDashboard = usage.readDashboard('today')
+  usage.invalidateCache()
+  const secondDashboard = await usage.readDashboard('today')
+  assert.equal(secondDashboard.aggregate?.calls, 99)
+  resolveUsage({ calls: 1, input: 1, output: 1 })
+  await firstDashboard
+  const cachedDashboard = await usage.readDashboard('today')
+  assert.equal(cachedDashboard.aggregate?.calls, 99, 'stale in-flight dashboard must not overwrite fresh cache')
+
+  let resolveProviders!: (value: unknown) => void
+  let providerCall = 0
+  const mgmt = new MagpieManagementService({
+    webApi: {
+      async requestJson(path) {
+        if (path === '/api/providers') {
+          providerCall += 1
+          if (providerCall === 1) return new Promise(resolve => { resolveProviders = resolve })
+          return { providers: [{ id: 'fresh-prov', name: 'Fresh Provider', models: [], off: false }] }
+        }
+        if (path === '/api/groups') return { groups: [] }
+        if (path === '/api/usage/quotas') return []
+        if (path === '/api/login/usage') return []
+        return {}
+      },
+    },
+  })
+
+  const firstSnapshot = mgmt.readSnapshot()
+  mgmt.invalidateCache()
+  const secondSnapshot = await mgmt.readSnapshot()
+  assert.equal(secondSnapshot.providers[0]?.id, 'fresh-prov')
+  resolveProviders({ providers: [{ id: 'stale-prov', name: 'Stale Provider', models: [], off: false }] })
+  await firstSnapshot
+  const cachedSnapshot = await mgmt.readSnapshot()
+  assert.equal(cachedSnapshot.providers[0]?.id, 'fresh-prov', 'stale in-flight snapshot must not overwrite fresh cache')
+})
+
+test('MagpieUsageService.invalidateCache syncs lastCommandKey so the next read does not invalidate redundantly', async () => {
+  let currentCommand: string | null = '/mock/magpie-a'
+  let dashboardCalls = 0
+  const service = new MagpieUsageService({
+    startupCommand: () => currentCommand,
+    webApi: {
+      async requestJson(path) {
+        if (path.startsWith('/api/usage?')) {
+          dashboardCalls += 1
+          return { calls: dashboardCalls, input: 10, output: 5 }
+        }
+        if (path === '/api/usage/quotas') return []
+        if (path === '/api/settings') return {}
+        if (path.startsWith('/api/usage/quotas/history')) return []
+        return {}
+      },
+    },
+  })
+
+  await service.readDashboard('today')
+  assert.equal(dashboardCalls, 1)
+
+  // Caller updates startupCommand and calls invalidateCache() explicitly before the next read.
+  currentCommand = '/mock/magpie-b'
+  service.invalidateCache()
+  let invalidateCount = 0
+  const originalInvalidate = service.invalidateCache.bind(service)
+  service.invalidateCache = () => {
+    invalidateCount += 1
+    originalInvalidate()
+  }
+  await service.readDashboard('today')
+  assert.equal(dashboardCalls, 2)
+  assert.equal(invalidateCount, 0, 'syncCommandKey must not trigger a second redundant invalidateCache()')
+})
+
+test('runMagpieCommand executes absolute exe directly, uses shell for Windows batch shims, and strips MAGPIE_NO_ACCOUNTS', async (t) => {
+  const previousNoAccounts = process.env.MAGPIE_NO_ACCOUNTS
+  process.env.MAGPIE_NO_ACCOUNTS = '1'
+  t.after(() => {
+    if (previousNoAccounts === undefined) delete process.env.MAGPIE_NO_ACCOUNTS
+    else process.env.MAGPIE_NO_ACCOUNTS = previousNoAccounts
+  })
+
+  const captured: Array<{ command: string; args: readonly string[]; shell: boolean | undefined; env: NodeJS.ProcessEnv | undefined }> = []
+  const fakeSpawnSync = ((command: string, args: readonly string[], options: { shell?: boolean; env?: NodeJS.ProcessEnv }) => {
+    captured.push({ command, args, shell: options.shell, env: options.env })
+    return { pid: 1, status: 0, signal: null, stdout: 'magpie 0.1.1500\n', stderr: '', output: [null, 'magpie 0.1.1500\n', ''] }
+  }) as unknown as typeof import('node:child_process').spawnSync
+
+  const exe = WINDOWS ? 'D:\\Program Files\\magpie\\magpie-windows-amd64.exe' : '/opt/My Tools/magpie'
+  const exeResult = await runMagpieCommand(exe, ['--version'], undefined, fakeSpawnSync)
+  assert.deepEqual(exeResult, { status: 0, stdout: 'magpie 0.1.1500\n' })
+  assert.equal(captured[0]!.command, exe)
+  assert.equal(captured[0]!.shell, false)
+  assert.equal(captured[0]!.env?.MAGPIE_NO_ACCOUNTS, undefined)
+  assert.equal(captured[0]!.env?.NO_COLOR, '1')
+  assert.equal(captured[0]!.env?.FORCE_COLOR, '0')
+  assert.ok((captured[0]!.env?.PATH ?? '').includes(WINDOWS ? 'D:\\Program Files\\magpie' : '/opt/My Tools'))
+
+  if (WINDOWS) {
+    const cmd = 'C:\\Users\\dev\\AppData\\Roaming\\npm\\magpie.cmd'
+    await runMagpieCommand(cmd, ['models', 'claude'], undefined, fakeSpawnSync)
+    const cmdCall = captured.find(entry => entry.command === cmd)
+    assert.ok(cmdCall, 'expected fakeSpawnSync to be invoked with the .cmd shim after Windows environment snapshot')
+    assert.equal(cmdCall.command, cmd)
+    assert.equal(cmdCall.shell, true)
+    assert.equal(cmdCall.env?.MAGPIE_NO_ACCOUNTS, undefined)
+  }
 })
