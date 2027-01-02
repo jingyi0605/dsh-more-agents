@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { posix, win32 } from 'node:path'
 import { commandEnvironment, resolveCommandPath, terminateChildProcess, WINDOWS, windowsShellInvocation } from './process-utils.js'
 
 const WEB_KEY_PATTERN = /^[A-Za-z0-9._~-]{16,256}$/u
@@ -46,6 +47,24 @@ interface MagpieWebPage {
   auth: MagpieWebAuth | null
 }
 
+/** Read the injected command path, treating blank values as unset. */
+export function configuredMagpieCommand(getter: (() => string | null) | null): string | null {
+  const raw = getter?.() ?? null
+  if (raw === null) return null
+  const trimmed = raw.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+/** Normalize a Magpie executable path so Windows casing/separators compare equal. */
+export function normalizeMagpieCommandKey(command: string | null, isWindows = WINDOWS): string | null {
+  if (command === null) return null
+  const trimmed = command.trim()
+  if (trimmed === '') return null
+  return isWindows ? win32.normalize(trimmed).toLowerCase() : posix.normalize(trimmed)
+}
+
+type MagpieCommandSource = 'configured' | 'resolved' | null
+
 /** Owns only the `magpie web` child started by this Host and its authenticated API session. */
 export class MagpieWebService {
   private readonly requestFetch: typeof fetch
@@ -56,9 +75,15 @@ export class MagpieWebService {
   private readonly cwd: string
   private readonly startupTimeoutMs: number
   private readonly key: string
+  private readonly stoppingChildren = new WeakMap<ChildProcess, Promise<void>>()
+  private pendingStop: Promise<void> | null = null
   private child: ChildProcess | null = null
   private page: MagpieWebPage | null = null
   private startup: Promise<void> | null = null
+  private activeCommandKey: string | null = null
+  private activeCommandSource: MagpieCommandSource = null
+  private startingCommandKey: string | null = null
+  private startingCommandSource: MagpieCommandSource = null
   private stopped = false
   private disposed = false
   private lifecycle = 0
@@ -78,33 +103,97 @@ export class MagpieWebService {
   async start(): Promise<void> {
     if (this.disposed) throw new Error('Magpie Web service has been disposed')
     this.stopped = false
+    if (this.startupCommand !== null) {
+      const desiredCommand = configuredMagpieCommand(this.startupCommand)
+      const desiredKey = normalizeMagpieCommandKey(desiredCommand)
+      if (desiredKey !== null) {
+        if (this.startup !== null) {
+          if (this.startingCommandKey === desiredKey) return this.startup
+          if (this.startingCommandSource === 'resolved' && this.activeCommandKey === desiredKey) return this.startup
+          return this.restart(desiredCommand)
+        }
+        if (this.page !== null) {
+          if (this.activeCommandKey === desiredKey) return
+          return this.restart(desiredCommand)
+        }
+        return this.launch(this.child ?? undefined, undefined, desiredCommand)
+      }
+      // startupCommand() returned null: reuse if already starting/running from resolveCommand(),
+      // restart only when previously launched from an explicit configured command.
+      if (this.startup !== null) {
+        if (this.startingCommandSource === 'resolved') return this.startup
+        return this.restart(null)
+      }
+      if (this.page !== null) {
+        if (this.activeCommandSource === 'resolved') return
+        return this.restart(null)
+      }
+      return this.launch(this.child ?? undefined, undefined, null)
+    }
     if (this.startup !== null) return this.startup
     if (this.page !== null) return
-    return this.launch()
+    return this.launch(this.child ?? undefined)
   }
 
-  private async launch(previousChild?: ChildProcess): Promise<void> {
+  private restart(desiredCommand: string | null): Promise<void> {
+    this.lifecycle += 1
+    const previousChild = this.child
+    const previousStartup = this.startup ?? undefined
+    this.child = null
+    this.page = null
+    this.activeCommandKey = null
+    this.activeCommandSource = null
+    return this.launch(previousChild ?? undefined, previousStartup, desiredCommand)
+  }
+
+  private async launch(
+    previousChild?: ChildProcess,
+    previousStartup?: Promise<void>,
+    requestedCommand?: string | null,
+  ): Promise<void> {
     const lifecycle = this.lifecycle
-    const starting = (async () => {
-      if (previousChild !== undefined) await this.stopChild(previousChild)
-      await this.startMagpieWeb(lifecycle)
+    const initialCommand = requestedCommand === undefined
+      ? configuredMagpieCommand(this.startupCommand)
+      : requestedCommand
+    const startingCommandKey = normalizeMagpieCommandKey(initialCommand)
+    const startingCommandSource: Exclude<MagpieCommandSource, null> = startingCommandKey === null ? 'resolved' : 'configured'
+    this.startingCommandKey = startingCommandKey
+    this.startingCommandSource = startingCommandSource
+    let starting: Promise<void> | null = null
+    const run = (async () => {
+      try {
+        if (previousChild !== undefined) await this.stopChild(previousChild)
+        const pendingStop = this.pendingStop
+        if (pendingStop !== null) await pendingStop.catch(() => undefined)
+        if (previousStartup !== undefined) await previousStartup.catch(() => undefined)
+        if (this.stopped || this.disposed || lifecycle !== this.lifecycle) {
+          throw new Error('Magpie Web startup was cancelled')
+        }
+        await this.startMagpieWeb(lifecycle, initialCommand)
+      } finally {
+        if (starting !== null && this.startup === starting) {
+          this.startup = null
+          this.startingCommandKey = null
+          this.startingCommandSource = null
+        }
+      }
     })()
-    this.startup = starting
-    try {
-      await starting
-    } finally {
-      if (this.startup === starting) this.startup = null
-    }
+    starting = run
+    this.startup = run
+    return run
   }
 
   async stop(): Promise<void> {
     this.stopped = true
     this.lifecycle += 1
     const child = this.child
+    const startup = this.startup
     this.child = null
     this.page = null
+    this.activeCommandKey = null
+    this.activeCommandSource = null
     if (child !== null) await this.stopChild(child)
-    await this.startup?.catch(() => undefined)
+    await startup?.catch(() => undefined)
   }
 
   async dispose(): Promise<void> {
@@ -139,11 +228,11 @@ export class MagpieWebService {
   ): Promise<T> {
     const { signal } = options
     signal?.throwIfAborted()
-    const lifecycle = this.lifecycle
     await this.start()
     signal?.throwIfAborted()
+    const lifecycle = this.lifecycle
     const page = this.page
-    if (page === null || lifecycle !== this.lifecycle) throw new Error('Magpie Web is not running')
+    if (page === null || this.stopped || this.disposed) throw new Error('Magpie Web is not running')
     try {
       return await request(page)
     } catch (error) {
@@ -181,11 +270,14 @@ export class MagpieWebService {
     return lifecycle === this.lifecycle ? this.page : null
   }
 
-  private async startMagpieWeb(lifecycle: number): Promise<void> {
+  private async startMagpieWeb(lifecycle: number, initialCommand: string | null = null): Promise<void> {
     // 探测结果可能来自用户手动指定的入口，或 Windows 上只有 `.cmd` 的 npm 全局安装。
-    const command = this.startupCommand?.() ?? await this.resolveCommand()
+    const explicitCommand = initialCommand ?? configuredMagpieCommand(this.startupCommand)
+    const commandSource: Exclude<MagpieCommandSource, null> = explicitCommand !== null ? 'configured' : 'resolved'
+    const command = explicitCommand ?? await this.resolveCommand()
     if (command === null) throw new Error('Magpie CLI is unavailable')
-    if (this.stopped || lifecycle !== this.lifecycle) throw new Error('Magpie Web startup was cancelled')
+    if (this.stopped || this.disposed || lifecycle !== this.lifecycle) throw new Error('Magpie Web startup was cancelled')
+    const commandKey = normalizeMagpieCommandKey(command)
     const invocation = WINDOWS && /\.(?:cmd|bat)$/iu.test(command)
       ? windowsShellInvocation(command, ['web', '--addr', '127.0.0.1:0', '--no-open'])
       : { command, args: ['web', '--addr', '127.0.0.1:0', '--no-open'] }
@@ -204,9 +296,12 @@ export class MagpieWebService {
       ...(WINDOWS && /\.(?:cmd|bat)$/iu.test(command) ? { windowsVerbatimArguments: true } : {}),
     })
     this.child = child
+    this.activeCommandKey = commandKey
+    this.activeCommandSource = commandSource
 
     const deadline = Date.now() + this.startupTimeoutMs
     let startupOutput = ''
+    let ready = false
     const readStartupOutput = (chunk: Buffer | string): void => {
       if (this.child !== child) return
       startupOutput = `${startupOutput}${chunk.toString()}`.slice(-8_192)
@@ -223,34 +318,44 @@ export class MagpieWebService {
       if (this.child === child) {
         this.child = null
         this.page = null
+        this.activeCommandKey = null
+        this.activeCommandSource = null
       }
     }
     child.once('error', onChildEnd)
     child.once('exit', onChildEnd)
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', readStartupOutput)
-    while (Date.now() < deadline) {
-      if (this.stopped || lifecycle !== this.lifecycle || this.child !== child || child.exitCode !== null || child.signalCode !== null) {
-        throw new Error('Magpie Web stopped before it became ready')
-      }
-      const page = this.page
-      if (page === null) {
-        await delay(50)
-        continue
-      }
-      try {
-        const value = await this.fetchJson(page, '/api/providers', {}, false)
-        if (this.page === page && isRecord(value) && Array.isArray(value.providers)) return
-      } catch {
-        if (this.stopped || lifecycle !== this.lifecycle || this.child !== child) {
+    try {
+      while (Date.now() < deadline) {
+        if (this.stopped || this.disposed || lifecycle !== this.lifecycle || this.child !== child || child.exitCode !== null || child.signalCode !== null) {
           throw new Error('Magpie Web stopped before it became ready')
         }
+        const page = this.page
+        if (page === null) {
+          await delay(50)
+          continue
+        }
+        try {
+          const value = await this.fetchJson(page, '/api/providers', {}, false)
+          if (this.page === page && !this.stopped && !this.disposed && lifecycle === this.lifecycle && isRecord(value) && Array.isArray(value.providers)) {
+            ready = true
+            return
+          }
+        } catch {
+          if (this.stopped || this.disposed || lifecycle !== this.lifecycle || this.child !== child) {
+            throw new Error('Magpie Web stopped before it became ready')
+          }
+        }
+        await delay(200)
       }
-      await delay(200)
+      throw new Error('Magpie Web did not become ready before the startup timeout')
+    } finally {
+      if (!ready) {
+        child.stdout?.off('data', readStartupOutput)
+        await this.stopChild(child)
+      }
     }
-    child.stdout?.off('data', readStartupOutput)
-    await this.stopChild(child)
-    throw new Error('Magpie Web did not become ready before the startup timeout')
   }
 
   private async fetchJson(page: MagpieWebPage, path: string, options: MagpieWebRequestOptions, allowNoContent: boolean): Promise<unknown | null> {
@@ -331,11 +436,24 @@ export class MagpieWebService {
     return cookie
   }
 
-  private async stopChild(child: ChildProcess): Promise<void> {
+  private stopChild(child: ChildProcess): Promise<void> {
     if (this.child === child) {
       this.child = null
       this.page = null
+      this.activeCommandKey = null
+      this.activeCommandSource = null
     }
+    const existing = this.stoppingChildren.get(child)
+    if (existing !== undefined) return existing
+    const stopping = this.terminateChild(child).finally(() => {
+      if (this.pendingStop === stopping) this.pendingStop = null
+    })
+    this.stoppingChildren.set(child, stopping)
+    this.pendingStop = stopping
+    return stopping
+  }
+
+  private async terminateChild(child: ChildProcess): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) return
     if (!WINDOWS && typeof child.pid === 'number') {
       try { process.kill(-child.pid, 'SIGTERM') } catch { terminateChildProcess(child) }

@@ -62,7 +62,7 @@ import { attachMagpieSessionNames, MagpieUsageService, magpieAgentForAdapter, ma
 import { readDshProviderSource } from './dsh-config.js'
 import { resolveHostModelCatalogReader } from '../../dsh-capabilities/host/model-catalog-adapter.js'
 import { MagpieManagementService } from './magpie-management.js'
-import { MagpieWebService } from './magpie-web.js'
+import { MagpieWebService, normalizeMagpieCommandKey } from './magpie-web.js'
 import { MagpieUpdateService } from './magpie-update.js'
 import type { MagpieDashboardPeriod, MagpieDashboardStreamChunk, MagpieSessionMetrics, MagpieUsageDashboard } from '../../shared/contracts/magpie-management.js'
 import type { MagpieUsageSnapshot } from '../../shared/contracts/subscription.js'
@@ -237,28 +237,41 @@ export function createCliAdaptersFeature(options: {
       let magpieCommand: string | null = null
       let magpieVersion: string | null = null
       const magpieWeb = options.magpieWeb ?? new MagpieWebService({ startupCommand: () => magpieCommand })
-      const magpieUsage = options.magpieUsage ?? new MagpieUsageService({ lifetimeSignal: lifetime.signal, webApi: magpieWeb })
+      const magpieUsage = options.magpieUsage ?? new MagpieUsageService({
+        lifetimeSignal: lifetime.signal,
+        webApi: magpieWeb,
+        startupCommand: () => magpieCommand,
+      })
       const magpieManagement = options.magpieManagement ?? new MagpieManagementService({ webApi: magpieWeb })
       const magpieUpdates = options.magpieUpdates ?? new MagpieUpdateService({ webApi: magpieWeb, version: () => magpieVersion })
       let magpieWebDesired = false
+      let magpieWebSyncGeneration = 0
       let magpieWebSync: Promise<void> = Promise.resolve()
-      const scheduleMagpieWebSync = (enabled: boolean): void => {
+      const scheduleMagpieWebSync = (enabled: boolean, interruptCurrent = false): void => {
         magpieWebDesired = enabled
+        const generation = ++magpieWebSyncGeneration
         if (!enabled) {
           magpieUpdates.stopBackgroundChecks()
-          void magpieWeb.stop().catch(() => undefined)
         }
+        const pendingStop = !enabled || interruptCurrent
+          ? magpieWeb.stop().catch(() => undefined)
+          : undefined
         const next = magpieWebSync.then(async () => {
-          if (magpieWebDesired !== enabled) return
+          if (pendingStop !== undefined) await pendingStop
+          if (generation !== magpieWebSyncGeneration || magpieWebDesired !== enabled) return
           if (!enabled) {
             await magpieWeb.stop()
             return
           }
           try {
             await magpieWeb.start()
-            magpieUpdates.startBackgroundChecks()
+            if (generation === magpieWebSyncGeneration && magpieWebDesired) {
+              magpieUpdates.startBackgroundChecks()
+            }
           } catch (error) {
-            console.warn('codingns4dsh: Magpie Web startup failed; the next Web API request will retry', error)
+            if (generation === magpieWebSyncGeneration) {
+              console.warn('codingns4dsh: Magpie Web startup failed; the next Web API request will retry', error)
+            }
           }
         })
         magpieWebSync = next.catch(() => undefined)
@@ -275,6 +288,7 @@ export function createCliAdaptersFeature(options: {
       scheduleMagpieWebSync(previousMagpieManagement && magpieInstalled)
       context.resources.add(async () => {
         magpieWebDesired = false
+        magpieWebSyncGeneration += 1
         await magpieWeb.stop()
         await magpieWebSync
         await magpieWeb.dispose()
@@ -1041,11 +1055,21 @@ export function createCliAdaptersFeature(options: {
             }
             if (lifetime.signal.aborted) return
             if (usable || customCommand === null || resetCommand) {
+              const previousCommand = magpieCommand
+              const nextCommand = usable ? detection.command : null
+              const commandChanged = normalizeMagpieCommandKey(previousCommand) !== normalizeMagpieCommandKey(nextCommand)
               if (resetCommand || (usable && customCommand !== null)) magpieDetection = detectionService
               magpieInstalled = usable
-              magpieCommand = usable ? detection.command : null
+              magpieCommand = nextCommand
               magpieVersion = usable ? detection.version : null
-              scheduleMagpieWebSync(context.services.settings?.get().modules.magpieManagement === true && usable)
+              if (commandChanged) {
+                magpieUsage.invalidateCache?.()
+                magpieManagement.invalidateCache?.()
+              }
+              scheduleMagpieWebSync(
+                context.services.settings?.get().modules.magpieManagement === true && usable,
+                commandChanged,
+              )
             }
           })
           magpieSelectionWrites = selection.catch(() => undefined)
@@ -1273,15 +1297,27 @@ export function createCliAdaptersFeature(options: {
             scheduleMagpieWebSync(false)
             return
           }
+          const detectionRequestId = magpieDetectionRequest
           void (!magpieInstalled
-            ? magpieDetection.detect({}, { force: true }).then(
-              detection => MagpieInstallDetectionService.isUsable(detection),
-              () => false,
-            )
-            : Promise.resolve(magpieInstalled)).then((installed) => {
-            if (!previousMagpieManagement) return
-            magpieInstalled = installed
-            if (installed) scheduleMagpieWebSync(true)
+            ? magpieDetection.detect({}, { force: true }).catch(() => null)
+            : Promise.resolve(null)).then((detection) => {
+            if (!previousMagpieManagement || lifetime.signal.aborted || detectionRequestId !== magpieDetectionRequest) return
+            if (detection !== null) {
+              const usable = MagpieInstallDetectionService.isUsable(detection)
+              const previousCommand = magpieCommand
+              const nextCommand = usable ? detection.command : null
+              const commandChanged = normalizeMagpieCommandKey(previousCommand) !== normalizeMagpieCommandKey(nextCommand)
+              magpieInstalled = usable
+              magpieCommand = nextCommand
+              magpieVersion = usable ? detection.version : null
+              if (commandChanged) {
+                magpieUsage.invalidateCache?.()
+                magpieManagement.invalidateCache?.()
+              }
+              if (usable) scheduleMagpieWebSync(true, commandChanged)
+              return
+            }
+            if (magpieInstalled) scheduleMagpieWebSync(true)
           })
         }))
       }

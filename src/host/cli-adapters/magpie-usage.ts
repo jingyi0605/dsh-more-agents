@@ -38,7 +38,7 @@ import { commandEnvironment, resolveCommandPath, runAsyncCommand, WINDOWS, withC
 import { parseMagpieWebProviders } from './magpie-management.js'
 import { collapseMagpieQuotaWindows, type MagpieRawQuotaWindow } from './magpie-quota-windows.js'
 import { parseMagpieContextResponse } from './magpie-context.js'
-import type { MagpieWebService } from './magpie-web.js'
+import { configuredMagpieCommand, normalizeMagpieCommandKey, type MagpieWebService } from './magpie-web.js'
 import { claudeModelDisplayName } from './model-catalog.js'
 
 const MAGPIE_CATALOG_TTL_MS = 60_000
@@ -157,6 +157,12 @@ export interface MagpieUsageServiceOptions {
   /** Test seam for the bounded `magpie models <agent>` command. */
   readonly readModels?: (agent: MagpieAgent, signal?: AbortSignal) => Promise<string | null>
   readonly readVersion?: (signal?: AbortSignal) => Promise<string | null>
+  /** 安装探测已经解析出的入口；设置后优先于 PATH 查找，避免两套解析结果不一致。 */
+  readonly startupCommand?: () => string | null
+  /** Test seam for resolving the default `magpie` executable when `startupCommand` is unset or returns null. */
+  readonly resolveCommand?: () => Promise<string | null>
+  /** Test seam for running bounded Magpie CLI subcommands. */
+  readonly runCommand?: (command: string, args: readonly string[], signal?: AbortSignal) => Promise<{ readonly status: number | null; readonly stdout: string } | null>
   readonly fetch?: typeof fetch
   readonly now?: () => number
   readonly timeoutMs?: number
@@ -200,6 +206,9 @@ export interface MagpieAccountPolicyMutationResult {
 export class MagpieUsageService {
   private readonly readModels: NonNullable<MagpieUsageServiceOptions['readModels']>
   private readonly readVersion: NonNullable<MagpieUsageServiceOptions['readVersion']>
+  private readonly startupCommand: (() => string | null) | null
+  private readonly resolveCommand: NonNullable<MagpieUsageServiceOptions['resolveCommand']>
+  private readonly runCommand: NonNullable<MagpieUsageServiceOptions['runCommand']>
   private readonly request: typeof fetch
   private readonly now: () => number
   private readonly timeoutMs: number
@@ -218,13 +227,19 @@ export class MagpieUsageService {
   private readonly dashboardRefreshes = new Map<MagpieDashboardPeriod, Promise<MagpieUsageDashboard>>()
   private readonly quotaLogoCache = new Map<string, string | null>()
   private providerCatalog: { readonly records: readonly MagpieProviderManagementRecord[]; readonly loadedAt: number } | undefined
+  private cacheGeneration = 0
+  private lastCommandKey: string | null
 
   constructor(options: MagpieUsageServiceOptions = {}) {
-    this.readModels = options.readModels ?? readMagpieModels
+    this.startupCommand = options.startupCommand ?? null
+    this.resolveCommand = options.resolveCommand ?? (() => resolveCommandPath('magpie'))
+    this.runCommand = options.runCommand ?? runMagpieCommand
+    this.lastCommandKey = this.startupCommand === null ? null : normalizeMagpieCommandKey(configuredMagpieCommand(this.startupCommand))
+    this.readModels = options.readModels ?? ((agent, signal) => this.readMagpieModels(agent, signal))
     // An injected catalog reader represents the whole fake CLI boundary in
     // unit tests; tests that exercise version handling inject readVersion too.
     this.readVersion = options.readVersion ?? (options.readModels === undefined
-      ? readMagpieVersion
+      ? (signal) => this.readMagpieVersion(signal)
       : async () => 'magpie 0.1.1295')
     this.request = options.fetch ?? fetch
     this.now = options.now ?? Date.now
@@ -232,6 +247,52 @@ export class MagpieUsageService {
     this.lifetimeSignal = options.lifetimeSignal
     this.webApi = options.webApi
     this.onDashboardTiming = options.onDashboardTiming
+  }
+
+  /** Clear cached CLI, dashboard, provider, and icon results after switching Magpie executables. */
+  invalidateCache(): void {
+    this.cacheGeneration += 1
+    this.lastCommandKey = this.startupCommand === null
+      ? null
+      : normalizeMagpieCommandKey(configuredMagpieCommand(this.startupCommand))
+    this.catalogs.clear()
+    this.catalogLoads.clear()
+    this.modelMetadata.clear()
+    this.modelMetadataLoads.clear()
+    this.versionCheck = undefined
+    this.versionLoad = undefined
+    this.dashboardCache.clear()
+    this.dashboardRefreshes.clear()
+    this.quotaLogoCache.clear()
+    this.providerCatalog = undefined
+  }
+
+  private syncCommandKey(): void {
+    if (this.startupCommand === null) return
+    const nextKey = normalizeMagpieCommandKey(configuredMagpieCommand(this.startupCommand))
+    if (nextKey === this.lastCommandKey) return
+    this.lastCommandKey = nextKey
+    this.invalidateCache()
+  }
+
+  private async readMagpieModels(agent: MagpieAgent, signal?: AbortSignal): Promise<string | null> {
+    const result = await this.executeMagpieCommand(['models', agent], signal)
+    return result?.status === 0 ? result.stdout : null
+  }
+
+  private async readMagpieVersion(signal?: AbortSignal): Promise<string | null> {
+    const result = await this.executeMagpieCommand(['--version'], signal)
+    return result?.status === 0 ? result.stdout : null
+  }
+
+  private async executeMagpieCommand(
+    args: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{ readonly status: number | null; readonly stdout: string } | null> {
+    this.syncCommandKey()
+    const command = configuredMagpieCommand(this.startupCommand) ?? await this.resolveCommand()
+    if (command === null) return null
+    return this.runCommand(command, args, signal)
   }
 
   async read(
@@ -433,6 +494,7 @@ export class MagpieUsageService {
   /** Read bounded, graph-ready usage and quota data through authenticated Magpie Web. */
   async readDashboard(period: MagpieDashboardPeriod, signal?: AbortSignal, force = false): Promise<MagpieUsageDashboard> {
     signal?.throwIfAborted()
+    this.syncCommandKey()
     const cached = this.dashboardCache.get(period)
     if (!force && cached !== undefined) {
       if (this.now() - cached.loadedAt >= MAGPIE_DASHBOARD_CACHE_TTL_MS) {
@@ -446,6 +508,8 @@ export class MagpieUsageService {
   /** Stream cumulative dashboard snapshots as each independent Web API part is ready. */
   async *readDashboardStream(period: MagpieDashboardPeriod, signal?: AbortSignal, force = false): AsyncIterable<MagpieDashboardStreamChunk> {
     signal?.throwIfAborted()
+    this.syncCommandKey()
+    const generation = this.cacheGeneration
     const cached = this.dashboardCache.get(period)
     if (!force && cached !== undefined) {
       const stale = this.now() - cached.loadedAt >= MAGPIE_DASHBOARD_CACHE_TTL_MS
@@ -457,10 +521,13 @@ export class MagpieUsageService {
       latest = chunk.dashboard
       yield chunk
     }
-    if (latest !== undefined) this.dashboardCache.set(period, { dashboard: latest, loadedAt: this.now() })
+    if (latest !== undefined && this.cacheGeneration === generation) {
+      this.dashboardCache.set(period, { dashboard: latest, loadedAt: this.now() })
+    }
   }
 
   private async refreshDashboard(period: MagpieDashboardPeriod, signal?: AbortSignal, force = false): Promise<MagpieUsageDashboard> {
+    const generation = this.cacheGeneration
     const pending = this.dashboardRefreshes.get(period)
     if (!force && pending !== undefined) return awaitWithSignal(pending, signal)
     let request: Promise<MagpieUsageDashboard> | null = null
@@ -468,10 +535,14 @@ export class MagpieUsageService {
       let latest: MagpieUsageDashboard | undefined
       for await (const chunk of this.readDashboardNetwork(period, signal)) latest = chunk.dashboard
       if (latest === undefined) throw new Error('Magpie dashboard returned no snapshot')
-      if (request !== null && this.dashboardRefreshes.get(period) === request) this.dashboardCache.set(period, { dashboard: latest, loadedAt: this.now() })
+      if (request !== null && this.cacheGeneration === generation && this.dashboardRefreshes.get(period) === request) {
+        this.dashboardCache.set(period, { dashboard: latest, loadedAt: this.now() })
+      }
       return latest
     })().finally(() => {
-      if (request !== null && this.dashboardRefreshes.get(period) === request) this.dashboardRefreshes.delete(period)
+      if (request !== null && this.cacheGeneration === generation && this.dashboardRefreshes.get(period) === request) {
+        this.dashboardRefreshes.delete(period)
+      }
     })
     request = task
     this.dashboardRefreshes.set(period, request)
@@ -871,17 +942,19 @@ export class MagpieUsageService {
   }
 
   private async attachQuotaLogos<T extends { readonly icon?: string }>(quotas: readonly T[], signal?: AbortSignal): Promise<readonly (T & { readonly logoDataUrl?: string })[]> {
+    this.syncCommandKey()
     const requestAssetDataUrl = this.webApi?.requestAssetDataUrl
     if (typeof requestAssetDataUrl !== 'function') return quotas
     const icons = [...new Set(quotas
       .map((quota) => quota.icon)
       .filter((icon): icon is string => icon !== undefined))].slice(0, MAX_MAGPIE_ICON_FETCHES)
     if (icons.length === 0) return quotas
+    const generation = this.cacheGeneration
     const logos = new Map<string, string | null>()
     await Promise.all(icons.map(async (icon) => {
       const cached = this.quotaLogoCache.get(icon)
       const logo = cached === undefined ? await this.readMagpieLogoDataUrl(icon, signal) : cached
-      if (cached === undefined) this.quotaLogoCache.set(icon, logo)
+      if (cached === undefined && this.cacheGeneration === generation) this.quotaLogoCache.set(icon, logo)
       logos.set(icon, logo)
     }))
     return quotas.map((quota) => {
@@ -905,6 +978,7 @@ export class MagpieUsageService {
   }
 
   private async loadCatalog(agent: MagpieAgent, signal?: AbortSignal): Promise<MagpieModelCatalog | null> {
+    this.syncCommandKey()
     const cached = this.catalogs.get(agent)
     const cacheTtl = cached?.catalog === null ? MAGPIE_FAILURE_CACHE_TTL_MS : MAGPIE_CATALOG_TTL_MS
     if (cached !== undefined && this.now() - cached.loadedAt < cacheTtl) {
@@ -913,6 +987,7 @@ export class MagpieUsageService {
     const pending = this.catalogLoads.get(agent)
     if (pending !== undefined) return awaitWithSignal(pending, signal)
 
+    const generation = this.cacheGeneration
     const request = Promise.resolve().then(async () => {
       // These checks are independent. Do not make every cold model-catalog
       // request wait for the version subprocess before starting Magpie's
@@ -925,6 +1000,7 @@ export class MagpieUsageService {
           .catch(() => null)
       const [supported, catalog] = await Promise.all([supportedRequest, catalogRequest])
       const result = supported ? catalog : null
+      if (this.cacheGeneration !== generation) return result
       const unavailableIssue = result !== null
         ? null
         : !supported
@@ -934,7 +1010,7 @@ export class MagpieUsageService {
       return result
     })
       .catch(() => null)
-      .finally(() => { if (this.catalogLoads.get(agent) === request) this.catalogLoads.delete(agent) })
+      .finally(() => { if (this.cacheGeneration === generation && this.catalogLoads.get(agent) === request) this.catalogLoads.delete(agent) })
     this.catalogLoads.set(agent, request)
     return awaitWithSignal(request, signal)
   }
@@ -955,9 +1031,11 @@ export class MagpieUsageService {
     const pending = this.modelMetadataLoads.get(loadKey)
     if (pending !== undefined) return awaitWithSignal(pending, signal)
 
+    const generation = this.cacheGeneration
     const request = this.readGatewayJson(catalog.gatewayOrigin, '/v1/models', this.lifetimeSignal)
       .then((response) => response.ok ? parseMagpieModelMetadata(response.value) : null)
       .then((models) => {
+        if (this.cacheGeneration !== generation) return models
         this.modelMetadata.delete(loadKey)
         this.modelMetadata.set(loadKey, {
           origin: catalog.gatewayOrigin!,
@@ -973,27 +1051,33 @@ export class MagpieUsageService {
         return models
       })
       .catch(() => null)
-      .finally(() => { if (this.modelMetadataLoads.get(loadKey) === request) this.modelMetadataLoads.delete(loadKey) })
+      .finally(() => { if (this.cacheGeneration === generation && this.modelMetadataLoads.get(loadKey) === request) this.modelMetadataLoads.delete(loadKey) })
     this.modelMetadataLoads.set(loadKey, request)
     return awaitWithSignal(request, signal)
   }
 
   private async supportedCli(signal?: AbortSignal): Promise<boolean> {
+    this.syncCommandKey()
     if (this.versionCheck !== undefined && this.now() - this.versionCheck.checkedAt < MAGPIE_CATALOG_TTL_MS) {
       return awaitWithSignal(Promise.resolve(this.versionCheck.supported), signal)
     }
     if (this.versionLoad !== undefined) return awaitWithSignal(this.versionLoad, signal)
+    const generation = this.cacheGeneration
     const load = this.readVersion(this.lifetimeSignal)
       .then((value) => {
         const supported = parseMagpieCliVersion(value)
-        this.versionCheck = { supported, executableAvailable: value !== null, checkedAt: this.now() }
+        if (this.cacheGeneration === generation) {
+          this.versionCheck = { supported, executableAvailable: value !== null, checkedAt: this.now() }
+        }
         return supported
       })
       .catch(() => {
-        this.versionCheck = { supported: false, executableAvailable: false, checkedAt: this.now() }
+        if (this.cacheGeneration === generation) {
+          this.versionCheck = { supported: false, executableAvailable: false, checkedAt: this.now() }
+        }
         return false
       })
-      .finally(() => { if (this.versionLoad === load) this.versionLoad = undefined })
+      .finally(() => { if (this.cacheGeneration === generation && this.versionLoad === load) this.versionLoad = undefined })
     this.versionLoad = load
     return awaitWithSignal(load, signal)
   }
@@ -1056,12 +1140,14 @@ export class MagpieUsageService {
 
   /** Provider management data is the canonical source when a usage row mislabels its upstream. */
   private async readProviderCatalog(signal?: AbortSignal): Promise<readonly MagpieProviderManagementRecord[]> {
+    this.syncCommandKey()
     const cached = this.providerCatalog
     if (cached !== undefined && this.now() - cached.loadedAt < MAGPIE_PROVIDER_CATALOG_TTL_MS) return cached.records
+    const generation = this.cacheGeneration
     const response = await this.readWebJson('/api/providers', signal)
     const parsed = response.ok ? parseMagpieWebProviders(response.value) : null
     const records = parsed?.records ?? []
-    if (parsed !== null) this.providerCatalog = { records, loadedAt: this.now() }
+    if (parsed !== null && this.cacheGeneration === generation) this.providerCatalog = { records, loadedAt: this.now() }
     return records
   }
 }
@@ -1276,24 +1362,17 @@ export function parseMagpieCliVersion(output: string | null): boolean {
   return true
 }
 
-async function readMagpieModels(agent: MagpieAgent, signal?: AbortSignal): Promise<string | null> {
-  const result = await runMagpieCommand(['models', agent], signal)
-  return result?.status === 0 ? result.stdout : null
-}
-
-async function readMagpieVersion(signal?: AbortSignal): Promise<string | null> {
-  const result = await runMagpieCommand(['--version'], signal)
-  return result?.status === 0 ? result.stdout : null
-}
-
-async function runMagpieCommand(args: readonly string[], signal?: AbortSignal): Promise<{ readonly status: number | null; readonly stdout: string } | null> {
-  const command = await resolveCommandPath('magpie')
-  if (command === null) return null
+export async function runMagpieCommand(
+  command: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+  run: typeof spawnSync = spawnSync,
+): Promise<{ readonly status: number | null; readonly stdout: string } | null> {
   const environment = commandEnvironment(command)
   // An inherited flag must not silently hide account-backed catalog entries;
   // this integration reads the complete Magpie catalog but never writes it.
   delete environment.MAGPIE_NO_ACCOUNTS
-  const run = (): Promise<{ readonly status: number | null; readonly stdout: string }> => runAsyncCommand(spawnSync, command, args, {
+  const execute = (): Promise<{ readonly status: number | null; readonly stdout: string }> => runAsyncCommand(run, command, args, {
     timeout: MAGPIE_CLI_TIMEOUT_MS,
     maxBuffer: MAX_MAGPIE_CLI_OUTPUT_BYTES,
     shell: WINDOWS && /\.(?:cmd|bat)$/iu.test(command),
@@ -1310,7 +1389,7 @@ async function runMagpieCommand(args: readonly string[], signal?: AbortSignal): 
     stdout: Buffer.byteLength(result.stdout, 'utf8') <= MAX_MAGPIE_CLI_OUTPUT_BYTES ? result.stdout : '',
   }))
   try {
-    return signal === undefined ? await run() : await withCommandSignal(signal, run)
+    return signal === undefined ? await execute() : await withCommandSignal(signal, execute)
   } catch {
     return null
   }
