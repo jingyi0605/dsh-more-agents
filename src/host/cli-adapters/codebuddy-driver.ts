@@ -34,6 +34,15 @@ import { missingOverrideDiagnostic, readAdapterInstallLocationOverride, resolveO
 import { isProviderDefaultModel } from './model-catalog.js'
 import { ACP_FORM_CLIENT_CAPABILITIES, acpElicitationResponse, readAcpElicitationRequest, type AcpElicitationRequest } from './acp-elicitation.js'
 import { WORKBUDDY_CREDENTIAL_PRELOAD } from './workbuddy-credential-bootstrap.js'
+import type { WorkBuddyLoginMethodId, WorkBuddyLoginState } from '../../shared/contracts/workbuddy-login.js'
+import {
+  WORKBUDDY_SUPPRESSED_BROWSER_VALUE,
+  extractWorkBuddyAuthMethods,
+  inferWorkBuddyDefaultLoginMethod,
+  isWorkBuddyAuthRequiredError,
+  resolveWorkBuddyAuthFilePath,
+} from './workbuddy-auth.js'
+import { WorkBuddyLoginCoordinator, type WorkBuddyLoginProcessHandle } from './workbuddy-login.js'
 
 /** WorkBuddy 将 Auto 拆成三个模型 ID，但它们实际是 Auto 的思考档位。 */
 const WORKBUDDY_AUTO_TIER_MODELS = [
@@ -91,6 +100,18 @@ export interface CodeBuddyDriverOptions {
   readonly sidecarSocketPath?: string
   /** 覆盖 WorkBuddy Electron 启动器路径。 */
   readonly workbuddyElectronPath?: string
+  /** 覆盖浏览器打开器，主要用于测试和受控 Host 弹窗。 */
+  readonly openBrowser?: (url: string) => Promise<boolean>
+  /** 判断某会话是否允许在 Host 本机自动打开浏览器（远程/PeerHost 会话必须返回 false）。 */
+  readonly shouldOpenBrowser?: (sessionId: string) => boolean
+  /** 覆盖 WorkBuddy 登录等待超时（毫秒）；默认 5 分钟。 */
+  readonly loginTimeoutMs?: number
+  /** 覆盖登录成功后状态保留时长（毫秒）；默认 10 秒。 */
+  readonly loginSucceededRetentionMs?: number
+  /** 覆盖重启/切换登录方式时等待新链接的上限（毫秒）。 */
+  readonly loginRestartWaitMs?: number
+  /** 登录状态变更回调（脱敏）。 */
+  readonly onWorkBuddyLoginState?: (state: WorkBuddyLoginState) => void
 }
 
 interface CodeBuddyPermissionRequest {
@@ -220,6 +241,7 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
   private readonly sidecarProcesses = new Map<string, { readonly client: WorkBuddyHttpAcpClient; readonly sidecar: WorkBuddySidecarClient; readonly sidecarSessionId: string; readonly providerSessionId: string; readonly dispose: () => Promise<void> }>()
   private readonly permissions = new Map<string, Map<string, CodeBuddyPermissionRequest>>()
   private readonly questions = new Map<string, Map<string, CodeBuddyQuestionRequest>>()
+  private readonly loginCoordinator: WorkBuddyLoginCoordinator
 
   constructor(options: CodeBuddyDriverOptions = {}) {
     this.profile = options.profile ?? CODEBUDDY_PROFILE
@@ -238,6 +260,14 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
     this.useSidecar = options.useSidecar ?? false
     this.sidecarSocketPath = options.sidecarSocketPath?.trim() || undefined
     this.workbuddyElectronPath = options.workbuddyElectronPath?.trim() || undefined
+    this.loginCoordinator = new WorkBuddyLoginCoordinator({
+      ...(options.openBrowser === undefined ? {} : { openBrowser: options.openBrowser }),
+      ...(options.shouldOpenBrowser === undefined ? {} : { shouldOpenBrowser: options.shouldOpenBrowser }),
+      ...(options.loginTimeoutMs === undefined ? {} : { loginTimeoutMs: options.loginTimeoutMs }),
+      ...(options.loginSucceededRetentionMs === undefined ? {} : { succeededRetentionMs: options.loginSucceededRetentionMs }),
+      ...(options.loginRestartWaitMs === undefined ? {} : { restartWaitMs: options.loginRestartWaitMs }),
+      ...(options.onWorkBuddyLoginState === undefined ? {} : { onStateChange: options.onWorkBuddyLoginState }),
+    })
     this.descriptor = {
       id: this.profile.adapterId,
       name: this.profile.displayName,
@@ -254,6 +284,35 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
 
   getDiscoveryDiagnostic(): string | undefined { return this.detectionDiagnostic }
   getDiscoveryFailure(): CodingNsCliDetection['detectionFailure'] { return this.detectionFailure }
+
+  /** 查询指定会话的 WorkBuddy 登录状态（脱敏）。 */
+  getWorkBuddyLoginState(sessionId: string): WorkBuddyLoginState | null {
+    return this.loginCoordinator.getState(sessionId)
+  }
+
+  /** 取消指定会话关联的 WorkBuddy 登录流程并返回最新状态。 */
+  cancelWorkBuddyLogin(sessionId: string): WorkBuddyLoginState | null {
+    return this.loginCoordinator.cancel(sessionId)
+  }
+
+  /** 使用指定或默认登录方式重新发起 WorkBuddy 登录并返回新状态。 */
+  async restartWorkBuddyLogin(
+    sessionId: string,
+    options: { readonly methodId?: WorkBuddyLoginMethodId; readonly allowBrowserOpen?: boolean; readonly signal?: AbortSignal } = {},
+  ): Promise<WorkBuddyLoginState | null> {
+    if (this.profile.adapterId !== WORKBUDDY_PROFILE.adapterId) return null
+    const command = this.cachedCommand ?? (await this.detect()).command
+    if (command === null) throw new Error(`${this.profile.displayName} CLI 未安装`)
+    const defaultMethodId = this.inferDefaultLoginMethod(command)
+    return this.loginCoordinator.restart({
+      sessionId,
+      defaultMethodId,
+      ...(options.methodId === undefined ? {} : { methodId: options.methodId }),
+      ...(options.allowBrowserOpen === undefined ? {} : { allowBrowserOpen: options.allowBrowserOpen }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      spawnLoginProcess: (signal) => this.spawnInitializedWorkBuddyProcess(command, undefined, signal),
+    })
+  }
 
   /** 回复 ACP 标准权限请求。 */
   async respondPermission(sessionId: string, response: CodingNsAgentPermissionResponse): Promise<void> {
@@ -384,52 +443,112 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
       return
     }
 
-    const environment = { ...this.runtimeEnvironment(command), ...(input.runtimeEnv ?? {}) }
-    const invocation = this.profile.adapterId === WORKBUDDY_PROFILE.adapterId
-      ? workBuddyDirectLaunchSpec(command, this.workbuddyElectronPath, this.configRoot, this.platform, environment)
-      : { command, args: ['--acp'], env: environment }
-    const rpc = new JsonRpcProcess({
-      ...invocation,
-      cwd: input.cwd,
-      spawn: this.runSpawn,
-    })
-    const processState = { rpc, providerSessionId: '' }
+    const createRpc = (): JsonRpcProcess => {
+      const environment = { ...this.runtimeEnvironment(command), ...(input.runtimeEnv ?? {}) }
+      const invocation = this.profile.adapterId === WORKBUDDY_PROFILE.adapterId
+        ? workBuddyDirectLaunchSpec(command, this.workbuddyElectronPath, this.configRoot, this.platform, environment)
+        : { command, args: ['--acp'], env: environment }
+      return new JsonRpcProcess({
+        ...invocation,
+        cwd: input.cwd,
+        spawn: this.runSpawn,
+      })
+    }
+    const attachServerRequests = (
+      targetRpc: JsonRpcProcess,
+      permissions: Map<string, CodeBuddyPermissionRequest>,
+      questions: Map<string, CodeBuddyQuestionRequest>,
+    ): void => {
+      // ACP 标准权限和 form elicitation 交给 DSH 原生组件；未知扩展请求快速取消。
+      targetRpc.setServerRequestHandler((message) => {
+        const elicitation = readAcpElicitationRequest(message)
+        if (elicitation !== null) {
+          questions.set(elicitation.requestId, { request: elicitation })
+          return new Promise<never>(() => undefined)
+        }
+        if (message.method === 'elicitation/create') return { action: 'cancel' }
+        const permission = codeBuddyPermissionRequest(message)
+        if (permission === null || message.id === undefined || message.id === null) return { outcome: { outcome: 'cancelled' } }
+        permissions.set(permission.requestId, { rpcId: message.id, allowOptionId: permission.allowOptionId, rejectOptionId: permission.rejectOptionId })
+        return new Promise<never>(() => undefined)
+      })
+    }
+    const openSession = (targetRpc: JsonRpcProcess): Promise<unknown> => input.providerSessionId
+      ? targetRpc.request('session/load', {
+        sessionId: input.providerSessionId,
+        cwd: input.cwd ?? process.cwd(),
+        mcpServers: acpBridgeMcpServers(input.sessionId, this.profile.adapterId),
+      }, sidecarSignalOptions(input.signal))
+      : targetRpc.request('session/new', {
+        cwd: input.cwd ?? process.cwd(),
+        mcpServers: acpBridgeMcpServers(input.sessionId, this.profile.adapterId),
+      }, sidecarSignalOptions(input.signal))
+
+    let rpc = createRpc()
+    let processState = { rpc, providerSessionId: '' }
     this.processes.set(input.sessionId, processState)
     const permissions = new Map<string, CodeBuddyPermissionRequest>()
     this.permissions.set(input.sessionId, permissions)
     const questions = new Map<string, CodeBuddyQuestionRequest>()
     this.questions.set(input.sessionId, questions)
-    // ACP 标准权限和 form elicitation 交给 DSH 原生组件；未知扩展请求快速取消。
-    rpc.setServerRequestHandler((message) => {
-      const elicitation = readAcpElicitationRequest(message)
-      if (elicitation !== null) {
-        questions.set(elicitation.requestId, { request: elicitation })
-        return new Promise<never>(() => undefined)
-      }
-      if (message.method === 'elicitation/create') return { action: 'cancel' }
-      const permission = codeBuddyPermissionRequest(message)
-      if (permission === null || message.id === undefined || message.id === null) return { outcome: { outcome: 'cancelled' } }
-      permissions.set(permission.requestId, { rpcId: message.id, allowOptionId: permission.allowOptionId, rejectOptionId: permission.rejectOptionId })
-      return new Promise<never>(() => undefined)
-    })
+    attachServerRequests(rpc, permissions, questions)
     try {
-      await rpc.request('initialize', {
+      const initializeResult = await rpc.request('initialize', {
         protocolVersion: 1,
         clientInfo: { name: 'codingns4dsh', version: '0.1.1' },
         clientCapabilities: ACP_FORM_CLIENT_CAPABILITIES,
       }, sidecarSignalOptions(input.signal))
       rpc.notify('initialized', {})
 
-      const session = input.providerSessionId
-        ? await rpc.request('session/load', {
-          sessionId: input.providerSessionId,
-          cwd: input.cwd ?? process.cwd(),
-          mcpServers: acpBridgeMcpServers(input.sessionId, this.profile.adapterId),
-        }, sidecarSignalOptions(input.signal))
-        : await rpc.request('session/new', {
-          cwd: input.cwd ?? process.cwd(),
-          mcpServers: acpBridgeMcpServers(input.sessionId, this.profile.adapterId),
-        }, sidecarSignalOptions(input.signal))
+      let session: unknown
+      try {
+        session = await openSession(rpc)
+      } catch (error) {
+        if (this.profile.adapterId !== WORKBUDDY_PROFILE.adapterId || !isWorkBuddyAuthRequiredError(error)) {
+          throw error
+        }
+        const defaultMethodId = this.inferDefaultLoginMethod(command)
+        const availableMethods = extractWorkBuddyAuthMethods(initializeResult)
+        const outcome = await this.loginCoordinator.ensureAuthenticated({
+          sessionId: input.sessionId,
+          rpc,
+          defaultMethodId,
+          availableMethods,
+          signal: input.signal,
+          spawnLoginProcess: (signal) => this.spawnInitializedWorkBuddyProcess(command, input.cwd, signal, input.runtimeEnv),
+        })
+        if (outcome.status !== 'succeeded') {
+          if (outcome.status === 'cancelled') {
+            throw new Error(input.signal?.aborted ? '请求已取消' : 'WorkBuddy 登录已取消')
+          }
+          throw new Error(outcome.error ?? 'WorkBuddy 登录失败')
+        }
+        if (outcome.adoptedByOwner && outcome.rpc !== undefined) {
+          if (outcome.rpc !== rpc) {
+            const oldRpc = rpc
+            rpc = outcome.rpc
+            processState = { rpc, providerSessionId: '' }
+            this.processes.set(input.sessionId, processState)
+            attachServerRequests(rpc, permissions, questions)
+            await oldRpc.disposeAndWait()
+          }
+        } else {
+          // 其他并发会话复用了本次登录，当前进程可能残留旧未登录态；重建进程以加载新写入的认证文件。
+          const oldRpc = rpc
+          await oldRpc.disposeAndWait()
+          rpc = createRpc()
+          processState = { rpc, providerSessionId: '' }
+          this.processes.set(input.sessionId, processState)
+          attachServerRequests(rpc, permissions, questions)
+          await rpc.request('initialize', {
+            protocolVersion: 1,
+            clientInfo: { name: 'codingns4dsh', version: '0.1.1' },
+            clientCapabilities: ACP_FORM_CLIENT_CAPABILITIES,
+          }, sidecarSignalOptions(input.signal))
+          rpc.notify('initialized', {})
+        }
+        session = await openSession(rpc)
+      }
       const providerSessionId = readSessionId(session) ?? input.providerSessionId ?? input.sessionId
       processState.providerSessionId = providerSessionId
       yield { type: 'session-binding', providerSessionId }
@@ -499,7 +618,7 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
       if (this.processes.get(input.sessionId) === processState) this.processes.delete(input.sessionId)
       this.permissions.delete(input.sessionId)
       this.questions.delete(input.sessionId)
-      await rpc.disposeAndWait()
+      if (!this.loginCoordinator.ownsRpc(rpc)) await rpc.disposeAndWait()
     }
   }
 
@@ -684,6 +803,9 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
 
   /** 中断当前 ACP 进程；服务端取消失败时仍关闭本轮进程。 */
   async interrupt(sessionId: string): Promise<void> {
+    if (this.profile.adapterId === WORKBUDDY_PROFILE.adapterId && this.loginCoordinator.hasActiveFlight()) {
+      this.loginCoordinator.cancel(sessionId)
+    }
     const sidecarState = this.sidecarProcesses.get(sessionId)
     if (sidecarState !== undefined) {
       await sidecarState.client.request('session/cancel', { sessionId: sidecarState.providerSessionId || sessionId }, { killOnAbort: false }).catch(() => undefined)
@@ -699,12 +821,57 @@ export class CodeBuddyCliDriver implements CodingNsCliDriver {
   }
 
   dispose(): void {
+    this.loginCoordinator.dispose()
     for (const state of this.processes.values()) state.rpc.dispose()
     this.processes.clear()
     for (const state of this.sidecarProcesses.values()) void state.dispose().catch(() => undefined)
     this.sidecarProcesses.clear()
     this.cachedCommand = null
     this.lastVersion = null
+  }
+
+  private async spawnInitializedWorkBuddyProcess(
+    command: string,
+    cwd: string | undefined,
+    signal: AbortSignal,
+    runtimeEnv?: Readonly<Record<string, string>>,
+  ): Promise<WorkBuddyLoginProcessHandle> {
+    const environment = { ...this.runtimeEnvironment(command), ...(runtimeEnv ?? {}) }
+    const invocation = workBuddyDirectLaunchSpec(command, this.workbuddyElectronPath, this.configRoot, this.platform, environment)
+    const rpc = new JsonRpcProcess({
+      ...invocation,
+      cwd,
+      spawn: this.runSpawn,
+    })
+    try {
+      const initializeResult = await rpc.request('initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: 'codingns4dsh', version: '0.1.1' },
+        clientCapabilities: ACP_FORM_CLIENT_CAPABILITIES,
+      }, sidecarSignalOptions(signal))
+      rpc.notify('initialized', {})
+      return { rpc, initializeResult }
+    } catch (error) {
+      rpc.dispose()
+      throw error
+    }
+  }
+
+  private inferDefaultLoginMethod(command: string): WorkBuddyLoginMethodId {
+    const commandRoots = commandProductRoots(command)
+    const productPaths = uniquePaths([
+      ...(this.modelCatalogPaths ?? []),
+      ...commandRoots.flatMap((root) => [
+        join(root, 'product.json'),
+        join(root, 'product.internal.json'),
+        join(root, 'product-ide.json'),
+        join(root, 'product.cloudhosted.json'),
+      ]),
+      join(this.configRoot, 'product.json'),
+      join(this.configRoot, 'cache/acc-product-config-v3.json'),
+      ...defaultModelCatalogPaths(this.profile, this.configRoot, this.environment),
+    ])
+    return inferWorkBuddyDefaultLoginMethod(productPaths, this.readModelCatalogFile)
   }
 
   private explicitCommand(): string | undefined {
@@ -1285,8 +1452,14 @@ function workBuddyDirectLaunchSpec(
   platform: NodeJS.Platform,
   environment: Readonly<Record<string, string | undefined>>,
 ): Pick<JsonRpcProcessOptions, 'command' | 'args' | 'env' | 'shell'> {
+  const explicitAuthFilePath = environment.CODEBUDDY_AUTH_FILE_PATH?.trim()
+  const migratedAuthFilePath = explicitAuthFilePath ? undefined : resolveWorkBuddyAuthFilePath(configRoot)
+  const authAndBrowserEnv: Record<string, string> = {
+    BROWSER: WORKBUDDY_SUPPRESSED_BROWSER_VALUE,
+    ...(migratedAuthFilePath === undefined ? {} : { CODEBUDDY_AUTH_FILE_PATH: migratedAuthFilePath }),
+  }
   const electron = workBuddyRuntime(cliCommand, electronOverride, platform, environment)
-  if (electron === undefined) return { command: cliCommand, args: ['--acp'], env: environment }
+  if (electron === undefined) return { command: cliCommand, args: ['--acp'], env: { ...environment, ...authAndBrowserEnv } }
 
   const isFile = (path: string): boolean => { try { return statSync(path).isFile() } catch { return false } }
   // 5.9.3 的 full/headless 与桌面使用的 lite 可能携带不同认证协议。
@@ -1309,6 +1482,7 @@ function workBuddyDirectLaunchSpec(
     shell: false,
     env: {
       ...environment,
+      ...authAndBrowserEnv,
       ELECTRON_RUN_AS_NODE: '1',
       WORKBUDDY_CONFIG_DIR: configRoot,
       CODEBUDDY_CONFIG_DIR: configRoot,
@@ -1531,24 +1705,130 @@ function workBuddyBundledCommandsInRoot(root: string, platform: NodeJS.Platform)
   return []
 }
 
-function bundledWorkBuddyCommands(platform: NodeJS.Platform, environment: Readonly<Record<string, string | undefined>>): readonly string[] {
+export interface ResolveWorkBuddyElectronOptions {
+  readonly electronPath?: string
+  readonly cliPath?: string
+  readonly platform?: NodeJS.Platform
+  readonly environment?: Readonly<Record<string, string | undefined>>
+  readonly homeDirectory?: string
+}
+
+/**
+ * 解析 WorkBuddy 自带的 Electron 主程序路径，供 ACP 驱动与只读计费子进程共用。
+ * Windows 优先选择 `versions\<ver>\WorkBuddy-app.exe`，避免误启动根目录的壳启动器 `WorkBuddy.exe`。
+ * 兼容 `WORKBUDDY_ELECTRON_PATH`、`WORKBUDDY_CLI_PATH` 与 `CODINGNS_AGENT_WORKBUDDY_PATH`；Linux 不猜路径返回 null。
+ */
+export function resolveWorkBuddyElectronExecutable(options: ResolveWorkBuddyElectronOptions = {}): string | null {
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32' && platform !== 'darwin') return null
+  const environment = options.environment ?? process.env
+  const homeDirectory = options.homeDirectory?.trim() || environment.HOME?.trim() || homedir()
+
+  const explicitElectron = options.electronPath?.trim() || environmentValue(environment, 'WORKBUDDY_ELECTRON_PATH')?.trim()
+  if (explicitElectron) return explicitElectron
+
+  const explicitCli = options.cliPath?.trim() || environmentValue(environment, 'WORKBUDDY_CLI_PATH')?.trim()
+  if (explicitCli) {
+    const resolvedFromCli = resolveWorkBuddyElectronFromCliPath(explicitCli, platform)
+    if (resolvedFromCli !== null) return resolvedFromCli
+  }
+
+  const override = readAdapterInstallLocationOverride(WORKBUDDY_PROFILE.adapterId, environment)
+  if (override !== null) {
+    return resolveWorkBuddyElectronFromOverride(override.path, platform)
+  }
+
+  for (const root of workBuddyDefaultInstallRoots(platform, environment, homeDirectory)) {
+    const resolved = findWorkBuddyElectronInInstallRoot(root, platform)
+    if (resolved !== null) return resolved
+  }
+  return null
+}
+
+function isExistingFile(path: string): boolean {
+  try { return statSync(path).isFile() } catch { return false }
+}
+
+function resolveWorkBuddyElectronFromCliPath(cliPath: string, platform: NodeJS.Platform): string | null {
   if (platform === 'darwin') {
-    const roots = [
+    const appRoot = cliPath.match(/^(.*\.app)\/Contents\/Resources\//u)?.[1]
+    if (appRoot === undefined) return null
+    const electron = join(appRoot, 'Contents/MacOS/Electron')
+    return isExistingFile(electron) ? electron : null
+  }
+  const bundledRoot = workBuddyBundledAppRoot(cliPath)
+  if (bundledRoot === undefined) return null
+  return findWorkBuddyElectronInInstallRoot(bundledRoot, platform)
+}
+
+function resolveWorkBuddyElectronFromOverride(overridePath: string, platform: NodeJS.Platform): string | null {
+  let stats: ReturnType<typeof statSync>
+  try {
+    stats = statSync(overridePath)
+  } catch {
+    return null
+  }
+  if (stats.isDirectory()) {
+    return findWorkBuddyElectronInInstallRoot(overridePath, platform)
+  }
+  if (!stats.isFile()) return null
+  if (platform === 'win32') {
+    const lowerName = basename(overridePath).toLowerCase()
+    if (WORKBUDDY_WINDOWS_EXECUTABLES.includes(lowerName as typeof WORKBUDDY_WINDOWS_EXECUTABLES[number])) {
+      // 用户可能把 CODINGNS_AGENT_WORKBUDDY_PATH 指向外层外壳 WorkBuddy.exe：
+      // 若同级 versions\<ver> 下存在真正的 Electron 主程序，必须优先选用它。
+      const versionRoots = workBuddyVersionRoots(dirname(overridePath))
+      for (const versionRoot of versionRoots) {
+        const versionExe = findWorkBuddyWindowsExecutable(versionRoot)
+        if (versionExe !== undefined) return versionExe
+      }
+      if (versionRoots.length > 0 && !lowerName.endsWith('-app.exe')) return null
+      return overridePath
+    }
+    return resolveWorkBuddyElectronFromCliPath(overridePath, platform)
+  }
+  return resolveWorkBuddyElectronFromCliPath(overridePath, platform)
+}
+
+function findWorkBuddyElectronInInstallRoot(root: string, platform: NodeJS.Platform): string | null {
+  const versionRoots = workBuddyVersionRoots(root)
+  if (platform === 'darwin') {
+    for (const installRoot of [...versionRoots, root]) {
+      const electron = join(installRoot, 'Contents/MacOS/Electron')
+      if (isExistingFile(electron)) return electron
+    }
+    return null
+  }
+  for (const versionRoot of versionRoots) {
+    const versionExe = findWorkBuddyWindowsExecutable(versionRoot)
+    if (versionExe !== undefined) return versionExe
+  }
+  // 存在 versions 子目录时，安装根目录的 WorkBuddy.exe 只是 ~655KB 外壳启动器，禁止用于 --eval。
+  if (versionRoots.length > 0) return null
+  return findWorkBuddyWindowsExecutable(root) ?? null
+}
+
+function workBuddyDefaultInstallRoots(
+  platform: NodeJS.Platform,
+  environment: Readonly<Record<string, string | undefined>>,
+  homeDirectory: string = homedir(),
+): readonly string[] {
+  if (platform === 'darwin') {
+    return [
       '/Applications/WorkBuddy AI.app',
       '/Applications/WorkBuddy.app',
-      join(homedir(), 'Applications/WorkBuddy AI.app'),
-      join(homedir(), 'Applications/WorkBuddy.app'),
+      join(homeDirectory, 'Applications/WorkBuddy AI.app'),
+      join(homeDirectory, 'Applications/WorkBuddy.app'),
     ]
-    return roots.flatMap((root) => workBuddyBundledCommandsInRoot(root, platform)).filter(existsSync)
   }
   if (platform === 'win32') {
     const userProfile = environmentValue(environment, 'USERPROFILE')?.trim()
     const local = environmentValue(environment, 'LOCALAPPDATA')?.trim()
       || (userProfile ? join(userProfile, 'AppData', 'Local') : undefined)
-      || join(homedir(), 'AppData/Local')
+      || join(homeDirectory, 'AppData/Local')
     const programFiles = environmentValue(environment, 'ProgramFiles')?.trim() || 'C:\\Program Files'
     const programFilesX86 = environmentValue(environment, 'ProgramFiles(x86)')?.trim()
-    const roots = uniquePaths([
+    return uniquePaths([
       join(local, 'Programs/WorkBuddy AI'),
       join(local, 'Programs/WorkBuddy'),
       join(programFiles, 'WorkBuddy AI'),
@@ -1558,6 +1838,16 @@ function bundledWorkBuddyCommands(platform: NodeJS.Platform, environment: Readon
         join(programFilesX86, 'WorkBuddy'),
       ] : []),
     ])
+  }
+  return []
+}
+
+function bundledWorkBuddyCommands(platform: NodeJS.Platform, environment: Readonly<Record<string, string | undefined>>): readonly string[] {
+  const roots = workBuddyDefaultInstallRoots(platform, environment)
+  if (platform === 'darwin') {
+    return roots.flatMap((root) => workBuddyBundledCommandsInRoot(root, platform)).filter(existsSync)
+  }
+  if (platform === 'win32') {
     return roots.flatMap((root) => workBuddyBundledCommandsInRoot(root, platform))
   }
   return []

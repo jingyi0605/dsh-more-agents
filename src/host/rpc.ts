@@ -396,6 +396,7 @@ const CODINGNS_RPC_ENDPOINTS = [
   'cli/terminal-jobs/list', 'cli/terminal-jobs/output', 'cli/terminal-jobs/stop',
   'cli/management/plan', 'cli/management/start', 'cli/management/status', 'cli/management/cancel',
   'cli/management/zcode-directory/get', 'cli/management/zcode-directory/set',
+  'cli/workbuddy/login/status', 'cli/workbuddy/login/cancel', 'cli/workbuddy/login/restart',
   'magpie/context', 'magpie/usage/dashboard', 'magpie/usage/dashboard/stream', 'magpie/usage/requests', 'magpie/usage/account/update', 'magpie/usage/reset',
   'magpie/management/snapshot', 'magpie/management/provider/update', 'magpie/management/group/update', 'magpie/management/account/update', 'magpie/management/detection',
   'sessionDeletion/prepare', 'sessionDeletion/commit', 'sessionDeletion/status', 'sessionDeletion/cancel', 'sessionDeletion/list',

@@ -28,6 +28,9 @@ import {
 } from './features/subscription-quota-groups.js'
 import { subscribeSessionAdapters } from './session-adapter-cache.js'
 import { loadCliSessionConfig } from './cli-session-config-cache.js'
+import { subscribeSubscriptionUsageRefresh } from './subscription-refresh.js'
+import { getCrossHostBinding } from './cross-host-bindings-store.js'
+import { parseVirtualSessionId } from '../shared/contracts/peer-host.js'
 import { dshPopupSurfaceStyle, dshSettingsButtonStyle, dshSettingsPrimaryButtonStyle, dshThemeColor } from './theme.js'
 import { backdropPointerDownHandler, useDismissOnOutsidePointer } from './popup-dismiss.js'
 import { callCodingNsRpcResult } from './rpc-call.js'
@@ -76,6 +79,41 @@ function usageCache(rpc: CodingNsRpcClient): UsageCache {
   let cache = usageCaches.get(rpc)
   if (cache === undefined) { cache = new Map(); usageCaches.set(rpc, cache) }
   return cache
+}
+
+function subscriptionHostKey(sessionId: string | undefined): string {
+  const trimmed = sessionId?.trim() ?? ''
+  if (trimmed === '') return '__local__'
+  const virtualSession = parseVirtualSessionId(trimmed)
+  if (virtualSession !== null) return virtualSession.hostId
+  const crossHost = getCrossHostBinding(trimmed)
+  if (crossHost !== undefined) return crossHost.agentHostId
+  return '__local__'
+}
+
+/** 仅失效目标 Host 上指定适配器的客户端用量缓存，保持 PeerHost 隔离。 */
+export function invalidateSubscriptionUsageCacheForHost(
+  cache: Pick<UsageCache, 'keys' | 'delete'>,
+  adapterId: string,
+  targetSessionId?: string,
+): void {
+  const targetHost = targetSessionId === undefined || targetSessionId.trim() === ''
+    ? undefined
+    : subscriptionHostKey(targetSessionId)
+  for (const key of cache.keys()) {
+    if (!key.startsWith('[')) continue
+    try {
+      const parsed = JSON.parse(key)
+      if (!Array.isArray(parsed) || parsed[0] !== adapterId) continue
+      if (targetHost !== undefined) {
+        const entrySession = typeof parsed[3] === 'string' ? parsed[3] : ''
+        if (subscriptionHostKey(entrySession) !== targetHost) continue
+      }
+      cache.delete(key)
+    } catch {
+      // Ignore non-JSON cache keys.
+    }
+  }
 }
 
 /** 重置或切换账号影响同一账号的所有模型额度，同时兼容旧管道键与当前 JSON 数组键。 */
@@ -213,6 +251,8 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
   openRef.current = open
   const snapshotRef = useRef(snapshot)
   snapshotRef.current = snapshot
+  const adapterIdRef = useRef<string | null>(adapterId)
+  adapterIdRef.current = adapterId
   const previousRunningRef = useRef(sessionRunning)
   const turnCompletedBypassRef = useRef(false)
   const forceHostRefreshRef = useRef(false)
@@ -225,6 +265,18 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
   previousRunningRef.current = sessionRunning
   const hasMagpieSnapshot = snapshot?.magpie != null
   useEffect(() => subscribeSessionAdapters(() => { bumpAdapterRevision((value) => value + 1) }), [])
+  useEffect(() => subscribeSubscriptionUsageRefresh(props.rpc, (event) => {
+    invalidateSubscriptionUsageCacheForHost(subscriptionUsageCache, event.adapterId, event.sessionId)
+    const currentSession = sessionRef.current?.trim() ?? ''
+    if (currentSession === '') return
+    if (event.sessionId !== undefined && event.sessionId.trim() !== '') {
+      if (subscriptionHostKey(event.sessionId) !== subscriptionHostKey(currentSession)) return
+    }
+    if (adapterIdRef.current !== null && adapterIdRef.current !== event.adapterId) return
+    turnCompletedBypassRef.current = true
+    if (event.force) forceHostRefreshRef.current = true
+    void refreshRef.current?.({ afterPending: true })
+  }), [props.rpc, subscriptionUsageCache])
 
   useLayoutEffect(() => {
     if (!open || !hasMagpieSnapshot || typeof document === 'undefined' || typeof window === 'undefined') return

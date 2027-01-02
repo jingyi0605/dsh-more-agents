@@ -24,6 +24,7 @@ import * as agentRolesDictionary from './locales/agentRoles.js'
 import * as desktopRefreshDictionary from './locales/desktopRefresh.js'
 import * as externalJobsDictionary from './locales/externalJobs.js'
 import * as temporarySessionsDictionary from './locales/temporarySessions.js'
+import * as workbuddyLoginDictionary from './locales/workbuddyLogin.js'
 
 /** Codingns4DSH 自有词典命名空间。词典缺少的语言由 DSH 自动回退到英文。 */
 export const CODINGNS_LOCALE_NS = 'codingns' as const
@@ -1328,6 +1329,7 @@ const en: Record<string, string> = {
   ...desktopRefreshDictionary.en,
   ...externalJobsDictionary.en,
   ...temporarySessionsDictionary.en,
+  ...workbuddyLoginDictionary.en,
 }
 
 const zh: Record<string, string> = {
@@ -1354,6 +1356,7 @@ const zh: Record<string, string> = {
   ...desktopRefreshDictionary.zh,
   ...externalJobsDictionary.zh,
   ...temporarySessionsDictionary.zh,
+  ...workbuddyLoginDictionary.zh,
 }
 
 /** 在当前 Client Cordis 作用域注册中英文词典。 */

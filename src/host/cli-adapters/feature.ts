@@ -31,6 +31,7 @@ import { readZcodeGoalCommand, ZcodeAppServerDriver } from './zcode-driver.js'
 import { resolveZCodeDesktopRuntime, validateZcodeInstallDirectory, ZCODE_INSTALL_DIRECTORY_ERROR } from './desktop-app-runtime.js'
 import type { ZcodeInstallDirectoryResult } from '../../shared/contracts/cli-management.js'
 import { CodeBuddyCliDriver, WorkBuddyCliDriver } from './codebuddy-driver.js'
+import { isWorkBuddyLoginMethodId, type WorkBuddyLoginMethodId } from '../../shared/contracts/workbuddy-login.js'
 import { CursorCliDriver } from './cursor-driver.js'
 import { KiroCliDriver } from './kiro-driver.js'
 import { QoderCliDriver } from './qoder-driver.js'
@@ -55,6 +56,7 @@ import { createArchivedSessionAdapterBackfill } from './archived-session-backfil
 import { CodingNsDshMessageProjector } from './dsh-message-projector.js'
 import { join } from 'node:path'
 import { CommandCodeSubscriptionService } from './command-code-subscription.js'
+import { CodeBuddySubscriptionService } from './codebuddy-subscription.js'
 import { ClaudeCodeSubscriptionService, ProviderSubscriptionService } from './provider-subscription.js'
 import { resolveStateDirectory } from '../state-directory.js'
 import { SubscriptionOverviewService } from './subscription-overview.js'
@@ -182,21 +184,25 @@ export function createCliAdaptersFeature(options: {
       context.resources.add(() => magpieSessionRouting.dispose())
       const antigravitySubscription = new AntigravitySubscriptionService()
       context.resources.add(() => antigravitySubscription.dispose())
+      const codeBuddySubscription = new CodeBuddySubscriptionService()
+      context.resources.add(() => codeBuddySubscription.dispose())
       const claudeUsageCacheFile = context.services.settings !== undefined || options.stateDirectory !== undefined
         ? join(resolveStateDirectory({ explicit: options.stateDirectory }), 'claude-usage-cache.json')
         : undefined
       const claudeCodeSubscription = new ClaudeCodeSubscriptionService({
         ...(claudeUsageCacheFile === undefined ? {} : { cacheFilePath: claudeUsageCacheFile }),
       })
-      // 用量查询超时统一生效；其他读取器随设置重建，AGY 与 Claude Code 保留缓存、在途查询和退避。
+      // 用量查询超时统一生效；其他读取器随设置重建，AGY、Claude Code 与 CodeBuddy/WorkBuddy 保留缓存、在途查询和退避。
       const buildSubscriptions = (settings: CodingNsSettings | undefined): ProviderSubscriptionService => {
         const timeoutMs = normalizeSubscriptionUsageSettings(settings?.subscriptionUsage).timeoutSecs * 1000
         antigravitySubscription.setTimeoutMs(timeoutMs)
+        codeBuddySubscription.setTimeoutMs(timeoutMs)
         claudeCodeSubscription.setTimeoutMs(timeoutMs)
         return new ProviderSubscriptionService({
           commandCode: new CommandCodeSubscriptionService({ timeoutMs }),
           timeoutMs,
           antigravityService: antigravitySubscription,
+          codeBuddyService: codeBuddySubscription,
           claudeCodeService: claudeCodeSubscription,
           zcode: { resolveRuntime: () => resolveZCodeDesktopRuntime(zcodeInstallDirectory) },
         })
@@ -382,6 +388,43 @@ export function createCliAdaptersFeature(options: {
         }
       }
       const translation = context.services.sessionTranslation
+      const isDesktopHost = (() => {
+        try {
+          const profile = asRecord(context.services.dshContext?.get?.('profileContext' as never))
+          return profile?.name === 'desktop'
+        } catch {
+          return false
+        }
+      })()
+      const sessionLocality = new Map<string, boolean>()
+      context.resources.add(() => sessionLocality.clear())
+      const recordSessionLocality = (sessionId: string, rpcContext: unknown): void => {
+        const localRequest = asRecord(rpcContext)?.localRequest
+        if (typeof localRequest !== 'boolean' || sessionId === '') return
+        if (sessionLocality.size >= 500 && !sessionLocality.has(sessionId)) {
+          const oldest = sessionLocality.keys().next().value
+          if (oldest !== undefined) sessionLocality.delete(oldest)
+        }
+        sessionLocality.set(sessionId, localRequest)
+      }
+      let lastWorkBuddySucceededKey: string | null = null
+      const workbuddyDriver = new WorkBuddyCliDriver({
+        shouldOpenBrowser: (sessionId) => {
+          if (getPeerWorkspaceBridge()?.getSessionMeta(sessionId) !== undefined) return false
+          const recorded = sessionLocality.get(sessionId)
+          if (recorded !== undefined) return recorded
+          return isDesktopHost
+        },
+        onWorkBuddyLoginState: (state) => {
+          if (state.status !== 'succeeded') return
+          const key = `${state.sessionId}|${state.startedAt ?? ''}|${state.updatedAt}`
+          if (lastWorkBuddySucceededKey === key) return
+          lastWorkBuddySucceededKey = key
+          codeBuddySubscription.invalidateWorkBuddy()
+          subscriptionOverview.invalidate()
+        },
+      })
+      if (options.registry !== undefined) context.resources.add(() => workbuddyDriver.dispose())
       // 启动只恢复持久化索引；旧会话在打开时迁移，禁止在首屏扫描全部历史。
       const registry = options.registry ?? new CodingNsCliAdapterRegistry([
         new CommandCodeDriver({ enableAcp: true }),
@@ -395,7 +438,7 @@ export function createCliAdaptersFeature(options: {
         new MiniMaxCodeDriver(),
         zcode,
         new CodeBuddyCliDriver(),
-        new WorkBuddyCliDriver(),
+        workbuddyDriver,
         new CursorCliDriver(),
         new KiroCliDriver(),
         new QoderCliDriver(),
@@ -877,6 +920,7 @@ export function createCliAdaptersFeature(options: {
           case 'adapter/set': return setAdapterEnabled(context.services.settings, registry, payload)
           case 'session/get': {
             const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
             const session = nativeSessions?.get(sessionId)
             if (session !== undefined && nativeSessions !== undefined && sessionStore.get(sessionId) === undefined) {
               sessionStore.migrateLegacySessions(collectMigrationChain(nativeSessions, session))
@@ -893,6 +937,7 @@ export function createCliAdaptersFeature(options: {
           }
           case 'session/set': {
             const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
             const previous = registry.getSession(sessionId)
             let config = readSessionConfig(payload)
             if (getPeerWorkspaceBridge()?.getSessionMeta(sessionId) !== undefined && !supportsCrossHostAdapter(config.adapterId)) {
@@ -939,6 +984,35 @@ export function createCliAdaptersFeature(options: {
             const sessionId = readSessionId(payload)
             translationRecovery.cancelSession(sessionId)
             return registry.interrupt(sessionId)
+          }
+          case 'workbuddy/login/status': {
+            const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
+            return workbuddyDriver.getWorkBuddyLoginState(sessionId)
+          }
+          case 'workbuddy/login/cancel': {
+            const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
+            return workbuddyDriver.cancelWorkBuddyLogin(sessionId)
+          }
+          case 'workbuddy/login/restart': {
+            const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
+            const rawMethodId = asRecord(payload)?.methodId
+            let methodId: WorkBuddyLoginMethodId | undefined
+            if (rawMethodId !== undefined) {
+              if (!isWorkBuddyLoginMethodId(rawMethodId)) {
+                throw new CodingNsRpcError('CODINGNS_CLI_INVALID_ARGUMENT', `不支持的 WorkBuddy 登录方式: ${String(rawMethodId)}`)
+              }
+              methodId = rawMethodId
+            }
+            const allowBrowserOpen = asRecord(rpcContext)?.localRequest === true
+              && getPeerWorkspaceBridge()?.getSessionMeta(sessionId) === undefined
+            return workbuddyDriver.restartWorkBuddyLogin(sessionId, {
+              ...(methodId === undefined ? {} : { methodId }),
+              allowBrowserOpen,
+              ...(signal === undefined ? {} : { signal }),
+            })
           }
           case 'team/status': return context.services.nativeTeam?.diagnostic() ?? registry.teamDiagnostic()
           case 'team/mode': return Promise.resolve(requireTeam(context).invoke('mode', payload, signal)).then(() => ({ enabled: asRecord(payload)?.enabled === true }))
