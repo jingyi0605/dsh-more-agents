@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
@@ -29,11 +30,19 @@ export interface FileTemporarySessionStoreOptions {
 export class FileTemporarySessionStore {
   readonly filePath: string
   private readonly now: () => number
+  private readonly temporarySessionIds = new Set<string>()
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(options: FileTemporarySessionStoreOptions) {
     this.filePath = resolveTemporarySessionsFilePath(options.stateDirectory)
     this.now = options.now ?? Date.now
+    this.warmTemporarySessionIdsSync()
+  }
+
+  /** Fast synchronous membership check used to keep temporary sessions out of global defaults. */
+  isTemporarySession(sessionId: string): boolean {
+    const id = sessionId.trim()
+    return id !== '' && this.temporarySessionIds.has(id)
   }
 
   /** Read all stored records (including entries fenced with `deletingAt`). */
@@ -184,19 +193,40 @@ export class FileTemporarySessionStore {
     return run
   }
 
+  private warmTemporarySessionIdsSync(): void {
+    try {
+      const raw = readFileSync(this.filePath, 'utf8')
+      const records = normalizeStoreFile(JSON.parse(raw) as unknown)
+      this.syncTemporarySessionIds(records)
+    } catch {
+      // Missing or corrupt files are handled lazily by readAllUnlocked().
+    }
+  }
+
+  private syncTemporarySessionIds(items: readonly TemporarySessionRecord[]): void {
+    this.temporarySessionIds.clear()
+    for (const item of items) this.temporarySessionIds.add(item.sessionId)
+  }
+
   private async readAllUnlocked(): Promise<TemporarySessionRecord[]> {
     let raw: string
     try {
       raw = await readFile(this.filePath, 'utf8')
     } catch (error) {
-      if (isEnoent(error)) return []
+      if (isEnoent(error)) {
+        this.temporarySessionIds.clear()
+        return []
+      }
       throw error
     }
     try {
       const parsed = JSON.parse(raw) as unknown
-      return normalizeStoreFile(parsed)
+      const records = normalizeStoreFile(parsed)
+      this.syncTemporarySessionIds(records)
+      return records
     } catch (error) {
       await this.quarantineCorruptFile(error)
+      this.temporarySessionIds.clear()
       return []
     }
   }
@@ -212,6 +242,7 @@ export class FileTemporarySessionStore {
     try {
       await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
       await rename(tmpPath, this.filePath)
+      this.syncTemporarySessionIds(items)
     } catch (error) {
       await rm(tmpPath, { force: true }).catch(() => undefined)
       throw error

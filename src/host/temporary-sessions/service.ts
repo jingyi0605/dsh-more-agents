@@ -33,6 +33,7 @@ import { debugInfo, debugWarn } from '../../shared/debug.js'
 import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
 import { ExternalSessionCleanupRegistry } from '../session-cleanup/external/registry.js'
 import type { ExternalCleanupEnv } from '../session-cleanup/external/types.js'
+import { runWithoutDefaultSessionAgent, runWithoutLastSessionAgentRecord } from '../session-agent-context.js'
 import { FileTemporarySessionStore } from './store.js'
 
 export interface TemporarySessionServiceOptions {
@@ -95,6 +96,10 @@ export class TemporarySessionService {
     this.externalCleanupEnv = options.externalCleanupEnv ?? {}
   }
 
+  isTemporarySession(sessionId: string): boolean {
+    return this.store.isTemporarySession(sessionId)
+  }
+
   async list(request: TemporarySessionListRequest = {}): Promise<TemporarySessionListResult> {
     await this.reconcileStaleEntries()
     const parentSessionId = readNonEmpty(request.parentSessionId)
@@ -155,7 +160,7 @@ export class TemporarySessionService {
       const createRequest = resolvedParent.workspaceId !== undefined
         ? { workspaceId: resolvedParent.workspaceId }
         : { cwd: resolvedParent.cwd }
-      const created = await controller.create(createRequest)
+      const created = await runWithoutDefaultSessionAgent(() => controller.create!(createRequest))
       tempSessionId = readNonEmpty(created?.sessionId) ?? ''
       if (tempSessionId === '' || tempSessionId === parentSessionId) {
         throw new Error('sessionController.create returned an invalid sessionId')
@@ -439,7 +444,7 @@ export class TemporarySessionService {
         ...(parentConfig.roleSnapshot === undefined ? {} : { roleSnapshot: parentConfig.roleSnapshot }),
       }
       try {
-        const saved = await this.options.setCliSessionConfig(tempSessionId, candidate)
+        const saved = await runWithoutLastSessionAgentRecord(() => this.options.setCliSessionConfig!(tempSessionId, candidate))
         return { inheritedConfig: saved ?? candidate }
       } catch (error) {
         debugWarn('codingns4dsh: failed to inherit external adapter for temporary session, falling back to DSH', {
@@ -460,7 +465,7 @@ export class TemporarySessionService {
     }
     if (this.options.setCliSessionConfig !== undefined
       && (nativeFallbackConfig.translationEnabled !== undefined || nativeFallbackConfig.roleSlug !== undefined)) {
-      await this.options.setCliSessionConfig(tempSessionId, nativeFallbackConfig).catch(() => undefined)
+      await runWithoutLastSessionAgentRecord(() => this.options.setCliSessionConfig!(tempSessionId, nativeFallbackConfig)).catch(() => undefined)
     }
 
     const nativeModel = this.options.nativeSessions?.modelSelection?.(parentSessionId)

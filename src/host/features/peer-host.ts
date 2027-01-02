@@ -24,6 +24,7 @@ import { resolveDshNativeDispatch } from '../modules/peer-host/peer-host-native-
 import { PeerHostNativeStreams } from '../modules/peer-host/peer-host-native-streams.js'
 import { FileAggregateWorkspaceOrderStore, VirtualWorkspaceRegistry } from '../modules/peer-host/peer-host-virtual-registry.js'
 import { CodingNsRpcError } from '../rpc-table.js'
+import { runWithoutDefaultSessionAgent } from '../session-agent-context.js'
 import { PeerHostWebSocketGateway, PEER_HOST_WS_PATH, type PeerHostWsGatewayEndpoint } from '../modules/peer-host/peer-host-ws-gateway.js'
 import { PeerHostWsProxyError, PeerHostWsProxyService, type PeerHostRemoteConnector } from '../modules/peer-host/host-ws-proxy-service.js'
 import { createPeerHostRemoteConnector } from '../modules/peer-host/host-ws-connector.js'
@@ -530,7 +531,11 @@ export function createPeerHostFeature(options: PeerHostFeatureOptions = {}): Fea
             if (dshNativeDispatch === undefined) throw new CodingNsRpcError('CODINGNS_RPC_UNSUPPORTED', '当前 Host 未提供 DSH Typert Gateway')
             const callerPeer = (rpcContext as { peer?: unknown } | undefined)?.peer
             const dispatchPeer = method === '$events/result' ? resolveStreamPeer(callerPeer) : callerPeer
-            return encodeNativeResponseBytes(await dshNativeDispatch.rpc(method, input.payload, (rpcContext as { signal?: AbortSignal } | undefined)?.signal, dispatchPeer))
+            const dispatch = () => dshNativeDispatch.rpc(method, input.payload, (rpcContext as { signal?: AbortSignal } | undefined)?.signal, dispatchPeer)
+            const response = method === 'session/create' && input.suppressDefaultSessionAgent === true
+              ? await runWithoutDefaultSessionAgent(dispatch)
+              : await dispatch()
+            return encodeNativeResponseBytes(response)
           }
           case 'nativeStream': {
             const method = requiredString(input.method, 'method')

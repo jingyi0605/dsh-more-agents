@@ -17,7 +17,7 @@ import { uiFontSize } from '../font-scale.js'
 import { useCodingNsTranslator } from '../locale.js'
 import { SettingsToggleRow, settingsControlClass, settingsIconButtonStyle } from '../settings-controls.js'
 
-type WorkspaceToggleField = 'showAdapterLogo' | 'showArchivedSessions' | 'showWorkspaceHiding' | 'showSubscriptionUsage' | 'showQuickPhrases' | 'showSkillQuickReference' | 'optimizeSessionTitles' | 'rememberConversationRightbarRatio' | 'enableSessionDeletion' | 'showDesktopRefreshButton' | 'unifySidebarScroll'
+type WorkspaceToggleField = 'showAdapterLogo' | 'showArchivedSessions' | 'showWorkspaceHiding' | 'showSubscriptionUsage' | 'showQuickPhrases' | 'showSkillQuickReference' | 'optimizeSessionTitles' | 'rememberConversationRightbarRatio' | 'enableSessionDeletion' | 'showDesktopRefreshButton' | 'unifySidebarScroll' | 'rememberLastSessionAgent'
 
 /** 工作区会话增强的单列设置面板。 */
 export function WorkspaceSessionEnhancementPanel({ services, enabled, snapshot, notify }: FeaturePanelProps): ReactElement {
@@ -114,6 +114,11 @@ export function WorkspaceSessionEnhancementPanel({ services, enabled, snapshot, 
       label: t('workspace.unifySidebarScroll'), description: t('workspace.unifySidebarScrollDescription'),
       checked: value.unifySidebarScroll ?? DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS.unifySidebarScroll, disabled,
       onChange: (checked) => updateSetting('unifySidebarScroll', checked),
+    }),
+    createElement(SettingsToggleRow, {
+      label: t('workspace.rememberLastSessionAgent'), description: t('workspace.rememberLastSessionAgentDescription'),
+      checked: value.rememberLastSessionAgent ?? DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS.rememberLastSessionAgent, disabled,
+      onChange: (checked) => updateSetting('rememberLastSessionAgent', checked),
     }),
     createElement(SettingsToggleRow, {
       label: t('workspace.enableSessionDeletion'),

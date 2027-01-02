@@ -8,6 +8,7 @@ import {
 } from '../../../shared/contracts/cross-host-agent.js'
 import type { DshNativeDispatch } from './peer-host-native-dispatch.js'
 import { normalizeWorkspacePlatform } from './peer-workspace-tool-executor.js'
+import { runWithoutDefaultSessionAgent } from '../../session-agent-context.js'
 
 export interface WorkspaceAnchorRecord {
   readonly workspaceId: string
@@ -205,12 +206,12 @@ async function createAnchorSession(
   workspaceId: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const result = await nativeDispatch.rpc('session/create', {
+  const result = await runWithoutDefaultSessionAgent(() => nativeDispatch.rpc('session/create', {
     args: {
       // DSH 0.3.0 起 session/create 只接受 workspaceId 或 cwd 其一；锚点会话落在该工作区自己的路径上。
       request: { workspaceId },
     },
-  }, signal)
+  }, signal))
   const record = asRecord(result)
   const sessionId = typeof record?.sessionId === 'string' && record.sessionId.trim() !== ''
     ? record.sessionId.trim()
