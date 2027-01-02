@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { CliSubscriptionUsage, ProviderBalanceUsage } from '../../shared/contracts/subscription.js'
 import { createConnection } from 'node:net'
+import { resolveWorkBuddyAuthCandidates } from './workbuddy-auth.js'
 
 type FetchLike = typeof fetch
 type CodeBuddyRegion = 'cn' | 'international'
@@ -193,19 +194,16 @@ function regionsForAdapter(adapterId: string): readonly CodeBuddyRegion[] {
 }
 
 function defaultAuthFiles(home: string, adapterId: string): readonly string[] {
-  if (adapterId === 'workbuddy') return [workBuddyAuthFileForHome(home)]
+  if (adapterId === 'workbuddy') {
+    const configRoot = process.env.WORKBUDDY_CONFIG_DIR?.trim() || join(home, '.workbuddy')
+    return resolveWorkBuddyAuthCandidates(home, configRoot, process.platform, process.env)
+  }
   return [
     authFileForHome(home),
     authFileForHome(join(home, '.codebuddy-cn-home')),
     authFileForHome(join(home, '.codebuddy-international-home')),
     authFileForHome(join(home, '.workbuddy')),
   ]
-}
-
-function workBuddyAuthFileForHome(home: string): string {
-  if (process.platform === 'win32') return join(home, 'AppData/Local/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info')
-  if (process.platform === 'darwin') return join(home, 'Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info')
-  return join(home, '.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info')
 }
 
 function readWorkBuddyAuthMetadata(files: readonly string[]): CodeBuddyAuth | null {

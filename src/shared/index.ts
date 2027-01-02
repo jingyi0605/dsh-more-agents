@@ -630,3 +630,14 @@ export {
   type PeerWorkspaceToolResult,
   type PeerWorkspaceToolSchemaDescriptor,
 } from './contracts/cross-host-agent.js'
+export {
+  WORKBUDDY_LOGIN_METHOD_IDS,
+  isWorkBuddyLoginMethodId,
+  sanitizeWorkBuddyAuthUrl,
+  type WorkBuddyLoginCancelRequest,
+  type WorkBuddyLoginMethodId,
+  type WorkBuddyLoginRestartRequest,
+  type WorkBuddyLoginState,
+  type WorkBuddyLoginStatus,
+  type WorkBuddyLoginStatusRequest,
+} from './contracts/workbuddy-login.js'

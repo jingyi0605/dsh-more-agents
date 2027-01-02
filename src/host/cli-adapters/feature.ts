@@ -31,6 +31,7 @@ import { readZcodeGoalCommand, ZcodeAppServerDriver } from './zcode-driver.js'
 import { resolveZCodeDesktopRuntime, validateZcodeInstallDirectory, ZCODE_INSTALL_DIRECTORY_ERROR } from './desktop-app-runtime.js'
 import type { ZcodeInstallDirectoryResult } from '../../shared/contracts/cli-management.js'
 import { CodeBuddyCliDriver, WorkBuddyCliDriver } from './codebuddy-driver.js'
+import { isWorkBuddyLoginMethodId, type WorkBuddyLoginMethodId } from '../../shared/contracts/workbuddy-login.js'
 import { CursorCliDriver } from './cursor-driver.js'
 import { KiroCliDriver } from './kiro-driver.js'
 import { QoderCliDriver } from './qoder-driver.js'
@@ -319,6 +320,34 @@ export function createCliAdaptersFeature(options: {
         }
       }
       const translation = context.services.sessionTranslation
+      const isDesktopHost = (() => {
+        try {
+          const profile = asRecord(context.services.dshContext?.get?.('profileContext' as never))
+          return profile?.name === 'desktop'
+        } catch {
+          return false
+        }
+      })()
+      const sessionLocality = new Map<string, boolean>()
+      context.resources.add(() => sessionLocality.clear())
+      const recordSessionLocality = (sessionId: string, rpcContext: unknown): void => {
+        const localRequest = asRecord(rpcContext)?.localRequest
+        if (typeof localRequest !== 'boolean' || sessionId === '') return
+        if (sessionLocality.size >= 500 && !sessionLocality.has(sessionId)) {
+          const oldest = sessionLocality.keys().next().value
+          if (oldest !== undefined) sessionLocality.delete(oldest)
+        }
+        sessionLocality.set(sessionId, localRequest)
+      }
+      const workbuddyDriver = new WorkBuddyCliDriver({
+        shouldOpenBrowser: (sessionId) => {
+          if (getPeerWorkspaceBridge()?.getSessionMeta(sessionId) !== undefined) return false
+          const recorded = sessionLocality.get(sessionId)
+          if (recorded !== undefined) return recorded
+          return isDesktopHost
+        },
+      })
+      if (options.registry !== undefined) context.resources.add(() => workbuddyDriver.dispose())
       // 启动只恢复持久化索引；旧会话在打开时迁移，禁止在首屏扫描全部历史。
       const registry = options.registry ?? new CodingNsCliAdapterRegistry([
         new CommandCodeDriver({ enableAcp: true }),
@@ -332,7 +361,7 @@ export function createCliAdaptersFeature(options: {
         new MiniMaxCodeDriver(),
         zcode,
         new CodeBuddyCliDriver(),
-        new WorkBuddyCliDriver(),
+        workbuddyDriver,
         new CursorCliDriver(),
         new KiroCliDriver(),
         new QoderCliDriver(),
@@ -757,6 +786,7 @@ export function createCliAdaptersFeature(options: {
           case 'adapter/set': return setAdapterEnabled(context.services.settings, registry, payload)
           case 'session/get': {
             const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
             const session = nativeSessions?.get(sessionId)
             if (session !== undefined && nativeSessions !== undefined && sessionStore.get(sessionId) === undefined) {
               sessionStore.migrateLegacySessions(collectMigrationChain(nativeSessions, session))
@@ -773,6 +803,7 @@ export function createCliAdaptersFeature(options: {
           }
           case 'session/set': {
             const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
             const previous = registry.getSession(sessionId)
             let config = readSessionConfig(payload)
             if (getPeerWorkspaceBridge()?.getSessionMeta(sessionId) !== undefined && !supportsCrossHostAdapter(config.adapterId)) {
@@ -817,6 +848,35 @@ export function createCliAdaptersFeature(options: {
             const sessionId = readSessionId(payload)
             translationRecovery.cancelSession(sessionId)
             return registry.interrupt(sessionId)
+          }
+          case 'workbuddy/login/status': {
+            const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
+            return workbuddyDriver.getWorkBuddyLoginState(sessionId)
+          }
+          case 'workbuddy/login/cancel': {
+            const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
+            return workbuddyDriver.cancelWorkBuddyLogin(sessionId)
+          }
+          case 'workbuddy/login/restart': {
+            const sessionId = readSessionId(payload)
+            recordSessionLocality(sessionId, rpcContext)
+            const rawMethodId = asRecord(payload)?.methodId
+            let methodId: WorkBuddyLoginMethodId | undefined
+            if (rawMethodId !== undefined) {
+              if (!isWorkBuddyLoginMethodId(rawMethodId)) {
+                throw new CodingNsRpcError('CODINGNS_CLI_INVALID_ARGUMENT', `不支持的 WorkBuddy 登录方式: ${String(rawMethodId)}`)
+              }
+              methodId = rawMethodId
+            }
+            const allowBrowserOpen = asRecord(rpcContext)?.localRequest === true
+              && getPeerWorkspaceBridge()?.getSessionMeta(sessionId) === undefined
+            return workbuddyDriver.restartWorkBuddyLogin(sessionId, {
+              ...(methodId === undefined ? {} : { methodId }),
+              allowBrowserOpen,
+              ...(signal === undefined ? {} : { signal }),
+            })
           }
           case 'team/status': return context.services.nativeTeam?.diagnostic() ?? registry.teamDiagnostic()
           case 'team/mode': return Promise.resolve(requireTeam(context).invoke('mode', payload, signal)).then(() => ({ enabled: asRecord(payload)?.enabled === true }))
