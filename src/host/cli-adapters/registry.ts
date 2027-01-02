@@ -714,6 +714,21 @@ export class CodingNsCliAdapterRegistry {
     catch { return undefined }
   }
 
+  /** Whether `sessionId` already has an explicit in-memory or persisted session binding. */
+  hasExplicitSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId) || this.sessionStore?.get(sessionId) !== undefined
+  }
+
+  /** Remove an auto-bound blank session binding (e.g. reverting to default DSH or Schedule). */
+  clearSession(sessionId: string): boolean {
+    const id = sessionId.trim()
+    if (id === '') return false
+    const removedMemory = this.sessions.delete(id)
+    this.lastUsages.delete(id)
+    const removedStore = this.sessionStore?.remove(id) === true
+    return removedMemory || removedStore
+  }
+
   getSession(sessionId: string): CodingNsCliSessionConfig {
     const teamRecord = this.sessions.get(sessionId) ?? this.sessionStore?.get(sessionId)
     if (teamRecord?.teamId && teamRecord.adapterId !== 'dsh' && !this.isEnabled(teamRecord.adapterId)) {
@@ -734,7 +749,7 @@ export class CodingNsCliAdapterRegistry {
     // 刚被加载）。此时必须读取 SessionStore，否则子会话会被当成 DSH 主会话，
     // 用户看到的仍是“默认 DSH Agent”。
     const stored = this.sessionStore?.get(sessionId)
-    if (stored !== undefined && (stored.adapterId === 'dsh' ? stored.teamId !== undefined : this.isEnabled(stored.adapterId))) {
+    if (stored !== undefined && (stored.adapterId === 'dsh' ? (stored.teamId !== undefined || stored.roleSlug !== undefined) : this.isEnabled(stored.adapterId))) {
       const config: CodingNsCliSessionConfig = {
         adapterId: stored.adapterId,
         ...(stored.nativeApprovalMode === undefined ? {} : { nativeApprovalMode: stored.nativeApprovalMode }),
@@ -753,8 +768,18 @@ export class CodingNsCliAdapterRegistry {
         ...(stored.teamMemberId === undefined ? {} : { teamMemberId: stored.teamMemberId }),
         ...(stored.credentialRefs === undefined ? {} : { credentialRefs: stored.credentialRefs }),
         ...(stored.delegatedTargets === undefined || stored.delegatedTargets.length === 0 ? {} : { delegatedTargets: stored.delegatedTargets }),
+        ...(stored.roleSlug === undefined ? {} : { roleSlug: stored.roleSlug }),
+        ...(stored.roleSnapshot === undefined ? {} : { roleSnapshot: stored.roleSnapshot }),
+        ...(stored.roleInstructionsDelivered === true ? { roleInstructionsDelivered: true } : {}),
       }
       this.sessions.set(sessionId, config)
+      if (config.adapterId === 'dsh') {
+        return mergeDshNativeSelection(
+          config,
+          this.nativeSessions?.get(sessionId),
+          this.nativeSessions?.modelSelection?.(sessionId),
+        )
+      }
       return { ...config, ...lastUsageField(this.lastUsages.get(sessionId)) }
     }
     const remembered = this.preferences.get('dsh') ?? this.findRememberedPreference('dsh')

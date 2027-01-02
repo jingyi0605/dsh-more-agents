@@ -15,6 +15,7 @@ import {
 } from '../../../shared/contracts/cross-host-agent.js'
 import { createVirtualSessionId, type HostScope, type PeerHostRecord } from '../../../shared/contracts/peer-host.js'
 import { CodingNsRpcError } from '../../rpc-table.js'
+import { runWithoutDefaultSessionAgent } from '../../session-agent-context.js'
 import type { PeerHostHttpProxyService } from './host-api-proxy-service.js'
 import type { DshNativeDispatch } from './peer-host-native-dispatch.js'
 import { readNativeRpcEnvelope } from './peer-host-native-transport.js'
@@ -389,7 +390,7 @@ export class CrossHostCoordinator {
     let created: unknown
     if (workspaceHostId === 'local') {
       if (this.options.dshNativeDispatch === undefined) throw new CodingNsRpcError('CODINGNS_RPC_UNSUPPORTED', 'DSH native dispatch is unavailable on this Host')
-      created = await this.options.dshNativeDispatch.rpc('session/create', payload, input.signal)
+      created = await runWithoutDefaultSessionAgent(() => this.options.dshNativeDispatch!.rpc('session/create', payload, input.signal))
     } else {
       const scope: HostScope = { hostId: this.options.localHostId, targetHostId: workspaceHostId, workspaceId, sessionId: null, scopeGeneration: 0 }
       const response = await this.options.httpProxy.request(workspaceHostId, {
@@ -399,7 +400,7 @@ export class CrossHostCoordinator {
         body: JSON.stringify({
           rpcId: `workspace-session-${randomUUID()}`,
           method: 'peerHost/nativeLocal',
-          payload: { method: 'session/create', scope, payload },
+          payload: { method: 'session/create', scope, payload, suppressDefaultSessionAgent: true },
         }),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       })

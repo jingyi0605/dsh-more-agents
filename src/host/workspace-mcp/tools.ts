@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { CodingNsHostServices } from '../features/types.js'
+import { runWithoutDefaultSessionAgent, runWithoutLastSessionAgentRecord } from '../session-agent-context.js'
 import { resolveTerminalAgentAccess, terminalAccessRefusal } from '../terminal/terminal-agent-access.js'
 import type { WorkspaceMcpTool } from './transport.js'
 import type { WorkspaceApprovalAdapter } from '../../dsh-capabilities/host/workspace-approval-adapter.js'
@@ -438,13 +439,13 @@ async function createSession(services: CodingNsHostServices, capability: Workspa
   signal.throwIfAborted()
   // DSH's supported create contract accepts workspaceId. Do not send cwd or
   // synthetic session IDs: DSH allocates the canonical identity itself.
-  const created = await capability.create({ workspaceId }, signal)
+  const created = await runWithoutDefaultSessionAgent(() => capability.create({ workspaceId }, signal))
   const sessionId = sessionIdOf(created)
   if (sessionId === null) return unavailable('WORKSPACE_MCP_SESSION_CREATE_UNAVAILABLE', 'DSH did not return a valid session identity.')
 
   if (adapterId !== 'dsh') {
     try {
-      adapterRegistry!.setSession(sessionId, { adapterId, ...(modelId === undefined ? {} : { modelId }) }, { rememberPreference: false, inheritSelection: false })
+      runWithoutLastSessionAgentRecord(() => adapterRegistry!.setSession(sessionId, { adapterId, ...(modelId === undefined ? {} : { modelId }) }, { rememberPreference: false, inheritSelection: false }))
       await adapterRegistry!.flushSessionBindings()
     } catch {
       return { ok: false, sessionId, workspaceId, adapterId, ...(modelId === undefined ? {} : { modelId }), status: 'uncertain', error: { code: 'WORKSPACE_MCP_ADAPTER_BINDING_FAILED', message: 'The session was created but its adapter could not be bound.' } }

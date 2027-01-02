@@ -1,3 +1,5 @@
+import { runWithoutDefaultSessionAgent } from '../../host/session-agent-context.js'
+
 export interface SessionActivationController {
   create?(request: { readonly sessionId?: string; readonly cwd?: string }): Promise<{ readonly sessionId: string }>
   resolveAgent?(sessionId: string): Promise<{ readonly agent?: unknown; readonly error?: unknown }>
@@ -18,7 +20,7 @@ export function createSessionActivator(store: { get(id: string): unknown } | und
       }
     }
     if (controller?.create === undefined) return null
-    const created = await controller.create({ sessionId, ...(cwd ? { cwd } : {}) })
+    const created = await runWithoutDefaultSessionAgent(() => controller.create!({ sessionId, ...(cwd ? { cwd } : {}) }))
     if (created.sessionId !== sessionId) throw Object.assign(new Error('DSH allocated a different session; native projection was refused'), { code: 'CODINGNS_SESSION_ID_MISMATCH' })
     return sessionId
   }

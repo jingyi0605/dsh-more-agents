@@ -223,6 +223,8 @@ export interface WorkspaceSessionEnhancementSettings {
   showDesktopRefreshButton: boolean
   /** 是否在桌面展开态把左侧栏顶部面板与工作区列表合并为同一条滚动条，并吸顶工作区标题。 */
   unifySidebarScroll: boolean
+  /** 新建会话时是否默认沿用全局上一次普通用户会话使用的 Agent 或自定义角色。 */
+  rememberLastSessionAgent: boolean
   /** 插件本地保存的快捷会话条目。 */
   quickPhrases: QuickPhrase[]
   /** 内置快捷会话是否已经完成首次初始化；仅用于兼容旧配置。 */
@@ -566,6 +568,7 @@ export const DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS: WorkspaceSessionEnh
   enableSessionDeletion: false,
   showDesktopRefreshButton: true,
   unifySidebarScroll: false,
+  rememberLastSessionAgent: false,
   quickPhrases: DEFAULT_QUICK_PHRASES.map((phrase) => ({ ...phrase })),
   quickPhrasesSeeded: true,
 }

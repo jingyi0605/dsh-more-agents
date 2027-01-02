@@ -309,7 +309,7 @@ function ensureSessionConfigLoaded(
   const promise = loadCliSessionConfig(rpc, sessionId, force ? { force: true } : {})
     .then((value) => {
       if (selectionUpdates.has(sessionId) || (selectionRevisions.get(sessionId) ?? 0) !== startRevision) return
-      publishSelection(sessionId, value, { authoritative: force })
+      publishSelection(sessionId, value, { authoritative: force, clearMissingRole: force })
     })
     .catch(() => {
       if (!selectionListeners.has(sessionId) || selectionUpdates.has(sessionId)) return
@@ -377,6 +377,7 @@ function useSelection(
   sessionId: string | undefined,
   rpc: CodingNsRpcClient,
   modelSelectionAdapterId?: string,
+  revalidateOnMount = false,
 ): [SelectionState, (next: SelectionState) => Promise<boolean>] {
   const cachedAdapterId = useSyncExternalStore(
     subscribeSessionAdapters,
@@ -386,9 +387,13 @@ function useSelection(
   const hintedAdapterId = normalizeExternalAdapterHint(modelSelectionAdapterId) ?? cachedAdapterId
   const hintedAdapterRef = useRef(hintedAdapterId)
   hintedAdapterRef.current = hintedAdapterId
+  const revalidateOnMountRef = useRef(revalidateOnMount)
+  revalidateOnMountRef.current = revalidateOnMount
+  const revalidatedSessionRef = useRef<string | undefined>(undefined)
   const [selection, setSelection] = useState<SelectionState>(() => readSelectionState(sessionId, hintedAdapterId))
 
   useEffect(() => {
+    revalidatedSessionRef.current = undefined
     if (sessionId === undefined || sessionId.trim() === '') {
       setSelection(DEFAULT_SELECTION)
       return
@@ -404,7 +409,10 @@ function useSelection(
     // 同一 Slot 可切换会话；缓存命中时 session/get 不再发布，需先同步当前会话。
     listener()
     const currentHint = hintedAdapterRef.current
-    const forceInitialLoad = currentHint !== undefined && selections.get(sessionId)?.adapterId !== currentHint
+    const shouldRevalidateBlank = revalidateOnMountRef.current
+    const forceInitialLoad = shouldRevalidateBlank
+      || (currentHint !== undefined && selections.get(sessionId)?.adapterId !== currentHint)
+    if (shouldRevalidateBlank) revalidatedSessionRef.current = sessionId
     ensureSessionConfigLoaded(rpc, sessionId, { force: forceInitialLoad })
     return () => {
       unsubscribeConfig()
@@ -426,6 +434,14 @@ function useSelection(
       }
     }
   }, [rpc, sessionId])
+
+  useEffect(() => {
+    if (sessionId === undefined || sessionId.trim() === '') return
+    if (revalidateOnMount && revalidatedSessionRef.current !== sessionId) {
+      revalidatedSessionRef.current = sessionId
+      ensureSessionConfigLoaded(rpc, sessionId, { force: true })
+    }
+  }, [rpc, sessionId, revalidateOnMount])
 
   useEffect(() => {
     if (sessionId === undefined || sessionId.trim() === '') return
@@ -452,7 +468,9 @@ function updateSessionSelection(rpc: CodingNsRpcClient, sessionId: string, next:
   const settled = promise
     .then((normalized) => {
       rememberCliSessionConfig(rpc, sessionId, normalized)
-      if (selectionUpdates.get(sessionId)?.revision === revision) publishSelection(sessionId, normalized, { authoritative: true })
+      if (selectionUpdates.get(sessionId)?.revision === revision) {
+        publishSelection(sessionId, normalized, { authoritative: true, clearMissingRole: true })
+      }
       return true
     })
     .catch(() => {
@@ -543,7 +561,11 @@ function sameSelectionState(left: SelectionState | undefined, right: SelectionSt
     && sameCredentialRefs(left.credentialRefs, right.credentialRefs)
 }
 
-function publishSelection(sessionId: string, next: SelectionState, options: { readonly authoritative?: boolean } = {}): void {
+function publishSelection(
+  sessionId: string,
+  next: SelectionState,
+  options: { readonly authoritative?: boolean; readonly clearMissingRole?: boolean } = {},
+): void {
   const roleCleared = next.roleSlug === ''
   const normalized: SelectionState = {
     adapterId: next.adapterId,
@@ -569,11 +591,12 @@ function publishSelection(sessionId: string, next: SelectionState, options: { re
   const preserveExternalCacheHint = options.authoritative !== true
     && normalized.adapterId === DSH_NATIVE_SESSION_ADAPTER_ID
     && normalizeExternalAdapterHint(cachedAdapter) !== undefined
-  const expectedRole = roleCleared ? undefined : normalized.roleSnapshot
+  const clearRole = roleCleared || (options.clearMissingRole === true && normalized.roleSnapshot === undefined)
+  const expectedRole = clearRole ? undefined : (normalized.roleSnapshot ?? sessionRoleSnapshot(sessionId))
   const shouldPublishAdapterCache = !preserveExternalCacheHint
     && (!unchanged || cachedAdapter !== normalized.adapterId || !sameRoleSnapshot(sessionRoleSnapshot(sessionId), expectedRole))
   if (shouldPublishAdapterCache) {
-    publishSessionSelection(sessionId, normalized.adapterId, roleCleared ? null : normalized.roleSnapshot)
+    publishSessionSelection(sessionId, normalized.adapterId, clearRole ? null : normalized.roleSnapshot)
   }
   if (!unchanged) {
     for (const listener of selectionListeners.get(sessionId) ?? []) listener()
@@ -766,11 +789,12 @@ function AgentSlot(props: CliSlotProps): ReactElement {
   const agentSessionParts = agentSessionKey ? agentSessionKey.split('\u0000') : undefined
   const sessionId = props.sessionId ?? (agentSessionParts?.[0] || undefined)
   const sessionLocked = agentSessionParts?.[1] === '1'
+  const sessionUnlocked = agentSessionParts !== undefined && agentSessionParts[1] === '0'
   const roleSessionState = agentSessionParts === undefined
     ? undefined
     : { running: agentSessionParts[2] === '1', awaitingFirstTurn: agentSessionParts[3] === '1' }
   const modelSelectionAdapterId = agentSessionParts?.[4] || undefined
-  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId)
+  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId, sessionUnlocked)
   const localRolesEnabled = useLocalAgentRolesEnabled(props.settings)
   const rolesState = useAgentRoles(props.rpc, props.locale.getSnapshot().active, localRolesEnabled)
   const [agents, setAgents] = useState<readonly CodingNsCliAdapterDescriptor[]>([{ id: 'dsh', name: 'DeepSeek Harness', installed: true, enabled: true, version: null, command: null }])
@@ -1777,8 +1801,9 @@ function ModelSlot(props: CliSlotProps): ReactElement | null {
   ))
   const modelSessionParts = modelSessionKey ? modelSessionKey.split('\u0000') : undefined
   const sessionId = props.sessionId ?? (modelSessionParts?.[0] || undefined)
+  const sessionUnlocked = modelSessionParts !== undefined && modelSessionParts[1] === '0'
   const modelSelectionAdapterId = modelSessionParts?.[2] || undefined
-  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId)
+  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId, sessionUnlocked)
   const teamMode = useTeamModeToggle(props, sessionId, selection.adapterId, modelSessionParts?.[1] === '1')
   const [catalogState, setCatalogState] = useState<ModelCatalogState | null>(null)
   const [refreshingAdapterId, setRefreshingAdapterId] = useState<string | null>(null)

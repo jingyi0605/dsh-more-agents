@@ -48,6 +48,9 @@ import {
   createFileCliSessionPersistence,
   resolveCliSessionsFilePath,
 } from './session-store.js'
+import { LastSessionAgentStore, resolveLastSessionAgentFilePath } from './last-session-agent-store.js'
+import { isLastSessionAgentRecordSuppressed, isNonRegularSession } from '../session-agent-context.js'
+import { installCreateAdapterBinding, isNonBlankOrNonUserNativeSession } from './create-session-agent-binding.js'
 import { createArchivedSessionAdapterBackfill } from './archived-session-backfill.js'
 import { CodingNsDshMessageProjector } from './dsh-message-projector.js'
 import { join } from 'node:path'
@@ -288,6 +291,52 @@ export function createCliAdaptersFeature(options: {
           ...(context.services.settings === undefined ? {} : { settings: context.services.settings }),
           ...(filePersistence === undefined ? {} : { persistence: filePersistence }),
         })
+      const lastSessionAgentFilePath = options.stateDirectory !== undefined
+        || (options.registry === undefined && context.services.settings !== undefined)
+        ? resolveLastSessionAgentFilePath(options.stateDirectory)
+        : undefined
+      const lastSessionAgentStore = new LastSessionAgentStore({
+        ...(lastSessionAgentFilePath === undefined ? {} : { filePath: lastSessionAgentFilePath }),
+      })
+      const MAX_TRACKED_CREATE_SESSIONS = 512
+      const autoBoundSessionIds = new Set<string>()
+      const scheduleReservedSessionIds = new Set<string>()
+      const trackBoundedSessionId = (target: Set<string>, id: string): void => {
+        if (id === '') return
+        target.delete(id)
+        target.add(id)
+        if (target.size > MAX_TRACKED_CREATE_SESSIONS) {
+          const oldest = target.values().next().value
+          if (oldest !== undefined) target.delete(oldest)
+        }
+      }
+      context.resources.add(() => {
+        autoBoundSessionIds.clear()
+        scheduleReservedSessionIds.clear()
+      })
+      const maybeRecordLastSessionAgent = (
+        sessionId: string,
+        config: CodingNsCliSessionConfig,
+        previous?: CodingNsCliSessionConfig,
+      ): void => {
+        if (isLastSessionAgentRecordSuppressed()) return
+        const id = sessionId.trim()
+        if (id === '' || isAssistantSession(id)) return
+        if (isNonRegularSession(id)) return
+        if (getPeerWorkspaceBridge()?.getSessionMeta(id) !== undefined) return
+        if (config.origin === 'subagent' || config.origin === 'plugin' || Boolean(config.teamId?.trim())) return
+        if (previous !== undefined && (
+          previous.origin === 'subagent'
+          || previous.origin === 'plugin'
+          || Boolean(previous.teamId?.trim())
+        )) return
+        const header = readNativeSessionHeader(nativeSessions, id)
+        if (header?.origin === 'subagent' || header?.origin === 'plugin') return
+        lastSessionAgentStore.record({
+          adapterId: config.adapterId,
+          roleSlug: config.roleSlug,
+        })
+      }
       const nativeSessions = context.services.nativeSessions
       const archivedAdapterBackfill = createArchivedSessionAdapterBackfill({
         dshContext: context.services.dshContext,
@@ -356,9 +405,15 @@ export function createCliAdaptersFeature(options: {
       // 因此可能是 undefined；只在启动瞬间取一次会让 fork 钩子永远装不上，fork 出来的
       // 子会话就成了默认 DSH 会话。所以已有 controller 时立即安装，同时订阅
       // sessionController 就绪事件，晚到的 controller 也会被包装。
+      const activeAgentRoles = () => (
+        context.services.settings?.get().modules.agentRoles === false
+          ? undefined
+          : context.services.agentRoles
+      )
       const pendingForkPresets = new Map<string, CodingNsCliSandboxMode>()
       context.resources.add(() => pendingForkPresets.clear())
       let forkBoundController: unknown
+      let createBoundController: unknown
       const bindForkAdapter = (controller: CodingNsNativeSessionController | undefined): (() => void) | undefined => {
         if (controller === undefined || controller === forkBoundController) return undefined
         const dispose = installForkAdapterBinding(controller, nativeSessions, sessionStore, registry, context.services.dshContext, pendingForkPresets)
@@ -369,27 +424,59 @@ export function createCliAdaptersFeature(options: {
           dispose()
         }
       }
+      const bindCreateAdapter = (controller: CodingNsNativeSessionController | undefined): (() => void) | undefined => {
+        if (controller === undefined || controller === createBoundController) return undefined
+        const dispose = installCreateAdapterBinding({
+          controller,
+          nativeSessions,
+          sessionStore,
+          registry,
+          lastSessionAgentStore,
+          readSettings: () => context.services.settings?.get(),
+          activeAgentRoles,
+          dshContext: context.services.dshContext,
+          isAssistantSession,
+          selectExternalModelForSession,
+          isScheduleSession: (sessionId) => scheduleReservedSessionIds.has(sessionId),
+          onAutoBoundSession: (sessionId) => trackBoundedSessionId(autoBoundSessionIds, sessionId),
+        })
+        if (dispose === undefined) return undefined
+        createBoundController = controller
+        return () => {
+          if (createBoundController === controller) createBoundController = undefined
+          dispose()
+        }
+      }
       const disposeForkAdapterBinding = bindForkAdapter(nativeSessions?.controller)
       if (disposeForkAdapterBinding !== undefined) context.resources.add(disposeForkAdapterBinding)
-      const forkControllerScope = context.services.dshContext?.inject?.(['sessionController'], (scoped) => {
+      const disposeCreateAdapterBinding = bindCreateAdapter(nativeSessions?.controller)
+      if (disposeCreateAdapterBinding !== undefined) context.resources.add(disposeCreateAdapterBinding)
+      const sessionControllerScope = context.services.dshContext?.inject?.(['sessionController'], (scoped) => {
         const controller = asRecord(scoped.get('sessionController'))
-        if (typeof controller?.fork !== 'function') return undefined
-        const dispose = bindForkAdapter(controller as unknown as CodingNsNativeSessionController)
-        if (dispose === undefined) return undefined
+        if (controller === null) return undefined
+        const typedController = controller as unknown as CodingNsNativeSessionController
+        const disposers: Array<() => void> = []
+        if (typeof controller.fork === 'function') {
+          const disposeFork = bindForkAdapter(typedController)
+          if (disposeFork !== undefined) disposers.push(disposeFork)
+        }
+        if (typeof controller.create === 'function') {
+          const disposeCreate = bindCreateAdapter(typedController)
+          if (disposeCreate !== undefined) disposers.push(disposeCreate)
+        }
+        if (disposers.length === 0) return undefined
+        const dispose = (): void => {
+          for (const item of disposers.reverse()) item()
+        }
         // 钩子随本 Feature 释放，不依赖 inject 作用域是否回收回调返回值。
         context.resources.add(dispose)
         return dispose
       })
-      if (forkControllerScope !== undefined) context.resources.add(() => forkControllerScope.dispose())
+      if (sessionControllerScope !== undefined) context.resources.add(() => sessionControllerScope.dispose())
       setAdapterRegistry(registry)
       const teamInputs = new TeamInputTracker()
       context.resources.add(() => teamInputs.clear())
       let teamAdapter: DshAgentTeamAdapter | undefined
-      const activeAgentRoles = () => (
-        context.services.settings?.get().modules.agentRoles === false
-          ? undefined
-          : context.services.agentRoles
-      )
       const teamDispatcher = new CodingNsTeamDispatcher({
         adapter: () => teamAdapter,
         registry,
@@ -420,6 +507,25 @@ export function createCliAdaptersFeature(options: {
         context.resources.add(() => teamScope.dispose())
       }
       if (dshContext?.on) {
+        const stopScheduleResolve = dshContext.on('schedule/resolve-agent' as never, ((rawSessionId: unknown, next: unknown) => {
+          const scheduleSessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
+          if (scheduleSessionId !== '') {
+            trackBoundedSessionId(scheduleReservedSessionIds, scheduleSessionId)
+            // DSH Schedule `new` targets create a fresh session via sessionController.create
+            // and immediately invoke schedule/resolve-agent before delivery. Revert any
+            // auto-bound default on that blank session so scheduled new conversations stay
+            // on the native DSH preset, while leaving `this_session` external sessions untouched.
+            if (autoBoundSessionIds.delete(scheduleSessionId)) {
+              const nativeSession = nativeSessions?.get(scheduleSessionId)
+              if (nativeSession === undefined || !isNonBlankOrNonUserNativeSession(nativeSession)) {
+                registry.clearSession(scheduleSessionId)
+                selectExternalModelForSession(dshContext, scheduleSessionId, { adapterId: 'dsh' })
+              }
+            }
+          }
+          return typeof next === 'function' ? (next as () => unknown)() : undefined
+        }) as never, { global: true, prepend: true } as never)
+        if (typeof stopScheduleResolve === 'function') context.resources.add(stopScheduleResolve as () => void)
         const stopCreated = dshContext.on('agent/created' as never, ((payload: unknown) => {
           const agent = asRecord(payload)?.agent
           if (agent && typeof agent.id === 'string') {
@@ -799,6 +905,8 @@ export function createCliAdaptersFeature(options: {
             const saved = registry.setSession(sessionId, config, {
               ...(config.roleSlug && config.roleSlug !== '' ? { rememberPreference: false } : {}),
             })
+            autoBoundSessionIds.delete(sessionId)
+            maybeRecordLastSessionAgent(sessionId, saved, previous)
             selectExternalModelForSession(dshContext, sessionId, saved)
             if (config.translationEnabled === false || previous.adapterId !== config.adapterId) translationRecovery.cancelSession(sessionId)
             return saved
@@ -1223,6 +1331,11 @@ export function createCliAdaptersFeature(options: {
             ? { prompt: '', translationPrompt: '', untranslatedPrompt: '', translatePrompt: false, attachments: [], credentialCarriers: [], messages: [], priorMessages: [], stepContinuation: false }
             : extractTurnInput(messages, context.services.dshContext, inboxInput)
 
+          const hasRealHumanTurnInput = !externalTurn
+            && !turnInput.stepContinuation
+            && !onlyScheduleMessages(messages)
+            && hasHumanUserInputInCurrentTurn(messages)
+
           const credentialResolution = await resolveCredentialEnvironment(
             context.services.credentials,
             context.services.credentialBroker,
@@ -1237,11 +1350,16 @@ export function createCliAdaptersFeature(options: {
               throw new CodingNsRpcError('CREDENTIAL_INJECTION_UNSUPPORTED', 'Native DSH credential tool is unavailable')
             }
             const selection = dshSelection
+            let effectiveConfig = config
             if (sessionId !== '' && (selection.modelId !== undefined || selection.effortId !== undefined)) {
               const header = readNativeSessionHeader(nativeSessions, sessionId)
-              registry.setSession(sessionId, { adapterId: 'dsh', ...selection,
+              effectiveConfig = registry.setSession(sessionId, { adapterId: 'dsh', ...selection,
                 ...(header?.origin === 'subagent' ? { origin: 'subagent', ...(typeof header.parentSession === 'string' ? { parentSessionId: header.parentSession } : {}) } : {}),
               }, { rememberPreference: header?.origin !== 'subagent' })
+            }
+            if (!isSessionTranslationLlmRequest(value) && hasRealHumanTurnInput) {
+              autoBoundSessionIds.delete(sessionId)
+              maybeRecordLastSessionAgent(sessionId, effectiveConfig, storedConfig)
             }
             // Native-session output translation wraps only DSH's own Provider stream:
             // preserve text/reasoning and attach the translation record; the client renders it.
@@ -1440,6 +1558,10 @@ export function createCliAdaptersFeature(options: {
           // 真正的收尾由最后一段的 finish、原生 turn/end 与 agent/status idle 补齐。
           let suspendedForNextStep = false
           try {
+            if (hasRealHumanTurnInput) {
+              autoBoundSessionIds.delete(sessionId)
+              maybeRecordLastSessionAgent(sessionId, config, storedConfig)
+            }
             const humanMessage = messages[findLatestHumanMessage(messages)]
             const original = readInputTranslation(humanMessage?.source)?.original
             const originalTask = delegationTaskTitle(extractText(humanMessage?.content), original)
@@ -1577,6 +1699,8 @@ export function createCliAdaptersFeature(options: {
       context.resources.add(async () => {
         // 独立索引文件直接落盘且不依赖即将停用的 DSH configEditor，先刷盘再停用，避免丢失最后 200ms 的绑定更新。
         if (filePersistence !== undefined) await sessionStore.flush()
+        await lastSessionAgentStore.flush()
+        lastSessionAgentStore.dispose()
         // DSH 先停用设置上下文再执行异步资源清理时，旧的写队列不能继续调用
         // configEditor，否则会出现 inactive context 并污染退出日志。
         sessionStore.dispose()
@@ -3252,6 +3376,17 @@ function findLatestHumanMessage(messages: readonly CodingNsCliMessage[]): number
     if (message !== undefined && isHumanUserMessage(message)) return index
   }
   return -1
+}
+
+function hasHumanUserInputInCurrentTurn(messages: readonly CodingNsCliMessage[]): boolean {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message === undefined) continue
+    if (message.role === 'assistant') break
+    if (isScheduledDelivery(message)) return false
+    if (isHumanUserMessage(message)) return true
+  }
+  return false
 }
 
 function containsDelegationInstruction(messages: readonly CodingNsCliMessage[]): boolean {

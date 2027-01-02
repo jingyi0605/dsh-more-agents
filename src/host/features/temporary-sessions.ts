@@ -16,6 +16,7 @@ import {
 } from '../cli-adapters/session-store.js'
 import type { ExternalCleanupEnv } from '../session-cleanup/external/types.js'
 import { resolveStateDirectory } from '../state-directory.js'
+import { registerNonRegularSessionGuard } from '../session-agent-context.js'
 import { TemporarySessionService } from '../temporary-sessions/service.js'
 import { deriveCallerKey } from './session-deletion.js'
 import type { CodingNsHostServices } from './types.js'
@@ -113,6 +114,8 @@ export function createTemporarySessionsFeature(
         ...(options.externalCleanupEnv === undefined ? {} : { externalCleanupEnv: options.externalCleanupEnv }),
         ...(options.now === undefined ? {} : { now: options.now }),
       })
+
+      context.resources.add(registerNonRegularSessionGuard((sessionId) => service.isTemporarySession(sessionId)))
 
       context.resources.add(context.services.rpc.register('temporarySessions', async (action, payload, caller) => {
         const call = fields(caller ?? {})

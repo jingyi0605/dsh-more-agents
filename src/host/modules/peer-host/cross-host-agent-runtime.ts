@@ -11,6 +11,7 @@ import {
   type PeerWorkspaceToolResult,
 } from '../../../shared/contracts/cross-host-agent.js'
 import type { DshNativeDispatch } from './peer-host-native-dispatch.js'
+import { runWithoutDefaultSessionAgent } from '../../session-agent-context.js'
 
 const MAX_RELAY_PULL_WAIT_MS = 25_000
 const DEFAULT_PICKUP_TIMEOUT_MS = 10_000
@@ -498,12 +499,12 @@ async function createAgentSession(
   scratchCwd: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const created = await nativeDispatch.rpc('session/create', {
+  const created = await runWithoutDefaultSessionAgent(() => nativeDispatch.rpc('session/create', {
     args: {
       // DSH 0.3.0 起 session/create 只接受 workspaceId 或 cwd 其一；直接传隔离目录，避免在 Agent Host 注册多余工作区。
       request: { cwd: scratchCwd },
     },
-  }, signal)
+  }, signal))
   const sessionId = readId(asRecord(created), ['sessionId', 'id'])
   if (sessionId === null) {
     throw new Error('Agent Host session/create did not return a sessionId')
